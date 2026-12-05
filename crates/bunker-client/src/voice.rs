@@ -114,7 +114,7 @@ impl Call {
                 if let Err(error) = result {
                     updates.send_modify(|status| {
                         status.routes.clear();
-                        status.error = Some(error.to_string());
+                        status.error = Some(format!("{error:#}"));
                     });
                     wake();
                 }

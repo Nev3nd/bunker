@@ -400,6 +400,33 @@ impl Meter {
     }
 }
 
+pub async fn wss(endpoint: &str) -> Result<()> {
+    let options = Options {
+        server: server_url(endpoint)?,
+        trusted_ca: None,
+        stun: None,
+        hello: ClientMessage::Create {
+            profile: profile(0),
+        },
+    };
+    let mut session = Session::spawn(options, || {});
+    let linked = timeout(
+        Duration::from_secs(20),
+        session
+            .status
+            .wait_for(|status| status.link.is_some() || status.error.is_some()),
+    )
+    .await??;
+    if let Some(error) = &linked.error {
+        bail!("{error}");
+    }
+    println!(
+        "WSS linked with webpki roots: {}",
+        linked.link.clone().unwrap()
+    );
+    Ok(())
+}
+
 pub fn encode_load(seconds: u64) -> Result<()> {
     let (source_w, source_h) = (2560_usize, 1440_usize);
     let target = (1920_u32, 1080_u32);

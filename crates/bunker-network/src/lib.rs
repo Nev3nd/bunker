@@ -172,7 +172,7 @@ impl Session {
                 status.stats.clear();
                 status.sharing.clear();
                 status.watchers.clear();
-                status.error = result.err().map(|error| error.to_string());
+                status.error = result.err().map(|error| format!("{error:#}"));
             });
             session.peers.clear();
             if let Some(mut socket) = session.socket {

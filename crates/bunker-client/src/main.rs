@@ -37,6 +37,13 @@ fn main() -> Result<()> {
         .worker_threads(2)
         .enable_all()
         .build()?;
+    if first == "--wss-probe" {
+        let endpoint = args
+            .next()
+            .and_then(|value| value.into_string().ok())
+            .context("Missing WSS URL")?;
+        return runtime.block_on(probe::wss(&endpoint));
+    }
     if first == "--video-probe" {
         let endpoint = args
             .next()
