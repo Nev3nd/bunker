@@ -103,6 +103,41 @@ impl Devices {
     }
 }
 
+/// WASAPI loopback: an input stream opened on a render endpoint records what
+/// the endpoint plays. Used for share system sound on Windows.
+pub struct Loopback {
+    _input: Stream,
+    pub capture: Consumer<f32>,
+    pub backend: &'static str,
+}
+
+impl Loopback {
+    pub fn open(controls: Arc<Controls>, output_id: Option<&str>) -> Result<Self> {
+        let host = cpal::default_host();
+        let backend = host.id().name();
+        let device = match output_id {
+            Some(id) => host.device_by_id(&id.parse()?),
+            None => host.default_output_device(),
+        }
+        .context("Selected playback device unavailable for loopback")?;
+        let (writer, capture) = RingBuffer::new(FRAME * 4);
+        let (config, format) = select_config(&device, false)?;
+        let input = match format {
+            SampleFormat::F32 => input::<f32>(&device, config, writer, controls.clone()),
+            SampleFormat::I16 => input::<i16>(&device, config, writer, controls.clone()),
+            SampleFormat::I32 => input::<i32>(&device, config, writer, controls.clone()),
+            SampleFormat::U16 => input::<u16>(&device, config, writer, controls.clone()),
+            _ => bail!("Unsupported loopback sample format"),
+        }?;
+        input.play().context("Could not start loopback capture")?;
+        Ok(Self {
+            _input: input,
+            capture,
+            backend,
+        })
+    }
+}
+
 pub struct DeviceInfo {
     pub id: String,
     pub label: String,

@@ -122,7 +122,12 @@ mod linux;
 #[cfg(target_os = "linux")]
 pub use linux::{Grant, request, start, start_system_audio};
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "windows")]
+mod windows;
+#[cfg(target_os = "windows")]
+pub use windows::{Grant, request, start, start_system_audio};
+
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
 mod unsupported;
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
 pub use unsupported::{Grant, request, start, start_system_audio};
