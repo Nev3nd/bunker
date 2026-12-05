@@ -445,6 +445,40 @@ impl Peer {
             .get_stats(Instant::now(), StatsSelector::None)
             .await;
         let mut stats = PeerStats::default();
+        let mut ice = crate::IceInfo {
+            connection: format!("{:?}", self.states.borrow()),
+            ..Default::default()
+        };
+        for entry in report.iter() {
+            match entry {
+                rtc::statistics::report::RTCStatsReportEntry::LocalCandidate(candidate) => {
+                    ice.local.push(format!(
+                        "{:?} {}:{} {}",
+                        candidate.candidate_type,
+                        candidate.address.clone().unwrap_or_default(),
+                        candidate.port,
+                        candidate.protocol
+                    ));
+                }
+                rtc::statistics::report::RTCStatsReportEntry::RemoteCandidate(candidate) => {
+                    ice.remote.push(format!(
+                        "{:?} {}:{} {}",
+                        candidate.candidate_type,
+                        candidate.address.clone().unwrap_or_default(),
+                        candidate.port,
+                        candidate.protocol
+                    ));
+                }
+                rtc::statistics::report::RTCStatsReportEntry::IceCandidatePair(pair) => {
+                    ice.pairs.push(format!(
+                        "{:?} nominated={} checks={}/{}",
+                        pair.state, pair.nominated, pair.requests_received, pair.responses_received
+                    ));
+                }
+                _ => {}
+            }
+        }
+        stats.ice = ice;
         if let Some(transport) = report.transport()
             && let Some(pair) = report
                 .candidate_pairs()

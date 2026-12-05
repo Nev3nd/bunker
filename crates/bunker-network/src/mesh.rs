@@ -150,9 +150,7 @@ async fn run(
                 }
             }
             _ = diagnostics.tick() => {
-                if peer.route.is_some()
-                    && let Ok(stats) = timeout(Duration::from_millis(250), peer.stats()).await
-                {
+                if let Ok(stats) = timeout(Duration::from_millis(250), peer.stats()).await {
                     let _ = events.try_send(Event::Stats(peer.id, stats));
                 }
             }

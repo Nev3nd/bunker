@@ -639,28 +639,45 @@ impl Bunker {
                 }
             });
         }
-        if !state.routes.is_empty() {
+        if state.members.len() > 1 {
             ui.collapsing(self.t(Text::Diagnostics), |ui| {
                 for member in state
                     .members
                     .iter()
-                    .filter(|member| state.routes.contains_key(&member.id))
+                    .filter(|member| state.own_id != Some(member.id))
                 {
-                    let stats = state.stats.get(&member.id).copied().unwrap_or_default();
+                    let stats = state.stats.get(&member.id).cloned().unwrap_or_default();
                     let ms = if self.settings.language == Language::Russian {
                         "мс"
                     } else {
                         "ms"
                     };
                     ui.label(RichText::new(&member.profile.name).strong());
-                    ui.label(format!(
-                        "RTT {}  ·  {} {}  ·  {} {}  ·  Opus",
-                        measured(stats.rtt_ms, ms),
-                        self.t(Text::Jitter),
-                        measured(stats.jitter_ms, ms),
-                        self.t(Text::PacketLoss),
-                        measured(stats.loss_percent, "%")
-                    ));
+                    if state.routes.contains_key(&member.id) {
+                        ui.label(format!(
+                            "RTT {}  ·  {} {}  ·  {} {}  ·  Opus",
+                            measured(stats.rtt_ms, ms),
+                            self.t(Text::Jitter),
+                            measured(stats.jitter_ms, ms),
+                            self.t(Text::PacketLoss),
+                            measured(stats.loss_percent, "%")
+                        ));
+                    }
+                    ui.label(
+                        RichText::new(format!("ICE {}", stats.ice.connection))
+                            .color(MUTED)
+                            .small(),
+                    );
+                    for line in stats
+                        .ice
+                        .local
+                        .iter()
+                        .map(|line| format!("local {line}"))
+                        .chain(stats.ice.remote.iter().map(|line| format!("remote {line}")))
+                        .chain(stats.ice.pairs.iter().map(|line| format!("pair {line}")))
+                    {
+                        ui.label(RichText::new(line).monospace().small().color(MUTED));
+                    }
                 }
             });
         }

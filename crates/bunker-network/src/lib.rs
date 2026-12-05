@@ -48,11 +48,20 @@ pub enum Route {
     Relayed,
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
+pub struct IceInfo {
+    pub connection: String,
+    pub local: Vec<String>,
+    pub remote: Vec<String>,
+    pub pairs: Vec<String>,
+}
+
+#[derive(Clone, Default)]
 pub struct PeerStats {
     pub rtt_ms: Option<f64>,
     pub jitter_ms: Option<f64>,
     pub loss_percent: Option<f64>,
+    pub ice: IceInfo,
 }
 
 pub struct Packet {
