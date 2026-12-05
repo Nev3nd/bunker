@@ -20,6 +20,22 @@ fn main() -> Result<()> {
         .worker_threads(2)
         .enable_all()
         .build()?;
+    if first == "--video-probe" {
+        let endpoint = args
+            .next()
+            .and_then(|value| value.into_string().ok())
+            .context("Missing WSS URL")?;
+        let ca = args.next().context("Missing trusted CA path")?;
+        return runtime.block_on(probe::video(&endpoint, ca.into()));
+    }
+    if first == "--capture-probe" {
+        let seconds = args
+            .next()
+            .and_then(|value| value.into_string().ok())
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(5);
+        return runtime.block_on(probe::capture(seconds));
+    }
     if first == "--direct-probe" {
         let endpoint = args
             .next()

@@ -1,9 +1,11 @@
 # Архитектура
 
-- `bunker-core` — TOML, локальный профиль, приглашения и протокол WSS v2.
-- `bunker-server` — Axum WSS, реестр комнат в памяти и маршрутизация SDP между участниками. Сюда не поступает RTP.
-- `bunker-network` — сессия, TLS, обмен SDP, webrtc-rs и адаптер Opus/RTP для Direct. Каждая пара участников имеет отдельную задачу ICE/SDP и ограниченную очередь аудио. UI получает события комнаты и выбранный путь ICE.
+- `bunker-core` — TOML, локальный профиль, приглашения и протокол WSS v3.
+- `bunker-server` — Axum WSS, реестр комнат в памяти и маршрутизация SDP и медиа-контролей между участниками. Сюда не поступает RTP.
+- `bunker-network` — сессия, TLS, обмен SDP, webrtc-rs и адаптеры Opus/RTP и H264/RTP для Direct. Каждая пара участников имеет отдельную задачу ICE/SDP и ограниченные очереди аудио и видео. UI получает события комнаты, выбранный путь ICE и списки подписок.
 - `bunker-audio` — CPAL, Opus, последовательность RTP и компенсация коротких потерь. PCM-контракт — mono f32 48 кГц, фреймы по 960 сэмплов.
+- `bunker-capture` — захват экрана: на Linux только PipeWire node, выданный порталом ScreenCast; контракт кадров — 32-битные RGB-строки в ограниченной очереди.
+- `bunker-media` — программный H264 (openh264) поверх Annex-B access units и конвертации BGRx→I420→RGBA.
 - `bunker-client` — egui, управление жизненным циклом звонка и связка аудио с сетевой сессией через ограниченные очереди.
 
 ## Голос
@@ -21,6 +23,8 @@ CPAL колбэк сводит вход в моно и пишет PCM в пре�
 Нативный libwebrtc из SDK исследуется отдельно за Cargo feature. `Room::connect` работает с сервером LiveKit, а эксперимент обращается к низкоуровневому API WebRTC из SDK. Он проверяет границу медиатранспорта, оставляя серверные протоколы независимыми.
 
 ## Экран и системный звук
+
+Видео идёт второй дорожкой H264 на том же PeerConnection, что и голос. Отправитель кодирует только при активных подписчиках и шлёт кадры лишь им; зритель управляет подпиской контролами `Media` протокола v3 (`subscribe`, `unsubscribe`, широковещательный `sharing`). Приёмная сторона депакетизирует RTP (FU-A/STAP-A) и собирает access units по marker-биту и timestamp. Программный openh264 собран без nasm с запасным C++-кодом; аппаратные пути и адаптация битрейта — отдельные задачи.
 
 В Wayland сначала открыть `CreateSession → SelectSources → Start → OpenPipeWireRemote` и читать только выданные portal FD/PipeWire node. На Hyprland портал в живой сессии сообщил маску источников 7. Перед выбором энкодера нужно проверить форматы и DMA-BUF, затем измерить стоимость копирования и кодирования на целевом GPU. На Windows проверить WGC и запасной DXGI на Windows 10/11, включая игровые окна. [ScreenCast portal](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.ScreenCast.html) · [Windows Graphics Capture](https://learn.microsoft.com/en-us/windows/apps/develop/media-authoring-processing/screen-capture)
 

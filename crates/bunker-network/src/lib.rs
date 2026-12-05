@@ -10,7 +10,8 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 use bunker_core::{
-    ClientMessage, Invitation, MAX_FRAME, Member, RoomError, ServerMessage, valid_token,
+    ClientMessage, Invitation, MAX_FRAME, MediaControl, Member, RoomError, ServerMessage,
+    valid_token,
 };
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
@@ -60,6 +61,12 @@ pub struct Packet {
     pub data: Bytes,
 }
 
+/// One reassembled H264 access unit in Annex-B form.
+pub struct VideoPacket {
+    pub peer: u64,
+    pub data: Bytes,
+}
+
 #[derive(Default, Clone)]
 pub struct Status {
     pub link: Option<String>,
@@ -68,6 +75,10 @@ pub struct Status {
     pub routes: BTreeMap<u64, Route>,
     pub failed: BTreeSet<u64>,
     pub stats: BTreeMap<u64, PeerStats>,
+    /// Peers that announced an active screen share.
+    pub sharing: BTreeSet<u64>,
+    /// Peers subscribed to our own screen share.
+    pub watchers: BTreeSet<u64>,
     pub signaling_lost: bool,
     pub error: Option<String>,
 }
@@ -76,7 +87,30 @@ pub struct Session {
     pub status: watch::Receiver<Status>,
     pub transmit: mpsc::Sender<Bytes>,
     pub received: mpsc::Receiver<Packet>,
+    pub video: mpsc::Sender<Bytes>,
+    pub video_received: mpsc::Receiver<VideoPacket>,
+    control: mpsc::Sender<ClientMessage>,
     stop: CancellationToken,
+}
+
+impl Session {
+    pub fn share(&self, sharing: bool) {
+        let _ = self.control.try_send(ClientMessage::Media {
+            to: 0,
+            control: MediaControl::Sharing(sharing),
+        });
+    }
+
+    pub fn watch(&self, peer: u64, subscribe: bool) {
+        let _ = self.control.try_send(ClientMessage::Media {
+            to: peer,
+            control: if subscribe {
+                MediaControl::Subscribe
+            } else {
+                MediaControl::Unsubscribe
+            },
+        });
+    }
 }
 
 impl Session {
@@ -86,12 +120,18 @@ impl Session {
         let (status_tx, status) = watch::channel(Status::default());
         let (transmit, input) = mpsc::channel(3);
         let (output, received) = mpsc::channel(32);
+        let (video, video_input) = mpsc::channel(3);
+        let (video_output, video_received) = mpsc::channel(8);
+        let (control, controls) = mpsc::channel(8);
         tokio::spawn(async move {
             let mut session = Runner {
                 status: status_tx,
                 wake,
                 input,
                 output,
+                video_input,
+                video_output,
+                controls,
                 peers: BTreeMap::new(),
                 socket: None,
             };
@@ -102,6 +142,8 @@ impl Session {
             session.update(|status| {
                 status.routes.clear();
                 status.stats.clear();
+                status.sharing.clear();
+                status.watchers.clear();
                 status.error = result.err().map(|error| error.to_string());
             });
             session.peers.clear();
@@ -113,6 +155,9 @@ impl Session {
             status,
             transmit,
             received,
+            video,
+            video_received,
+            control,
             stop,
         }
     }
@@ -129,6 +174,9 @@ struct Runner<W> {
     wake: W,
     input: mpsc::Receiver<Bytes>,
     output: mpsc::Sender<Packet>,
+    video_input: mpsc::Receiver<Bytes>,
+    video_output: mpsc::Sender<VideoPacket>,
+    controls: mpsc::Receiver<ClientMessage>,
     peers: BTreeMap<u64, Link>,
     socket: Option<Socket>,
 }
@@ -155,6 +203,7 @@ impl<W: Fn()> Runner<W> {
             loopback,
             stun: options.stun,
             audio: self.output.clone(),
+            video: self.video_output.clone(),
             events,
         };
         let mut id = None;
@@ -183,6 +232,13 @@ impl<W: Fn()> Runner<W> {
                                 let _ = peer.signal.try_send(description);
                             }
                         }
+                        Some(ServerMessage::Media { from, control }) => self.update(|status| match control {
+                            MediaControl::Sharing(active) => {
+                                if active { status.sharing.insert(from); } else { status.sharing.remove(&from); }
+                            }
+                            MediaControl::Subscribe => { status.watchers.insert(from); }
+                            MediaControl::Unsubscribe => { status.watchers.remove(&from); }
+                        }),
                         Some(ServerMessage::Error { code }) => bail!("{}", match code {
                             RoomError::Invalid => "The server rejected the request",
                             RoomError::Missing => "The invitation expired or the room is unknown",
@@ -221,6 +277,21 @@ impl<W: Fn()> Runner<W> {
                         }
                     }
                 }
+                Some(data) = self.video_input.recv() => {
+                    let status = self.status.borrow();
+                    for id in &status.watchers {
+                        if let Some(peer) = self.peers.get(id) {
+                            let _ = peer.video.try_send(data.clone());
+                        }
+                    }
+                }
+                Some(message) = self.controls.recv() => {
+                    if let Some(socket) = self.socket.as_mut()
+                        && write(socket, message).await.is_err()
+                    {
+                        self.lose_signaling()?;
+                    }
+                }
                 _ = &mut deadline, if id.is_none() => bail!("Signaling did not confirm room entry"),
                 _ = timer.tick() => {
                     if self.socket.is_some() && last_signal.elapsed() >= Duration::from_secs(35) {
@@ -251,6 +322,8 @@ impl<W: Fn()> Runner<W> {
             status.routes.retain(|id, _| ids.contains(id));
             status.stats.retain(|id, _| ids.contains(id));
             status.failed.retain(|id| ids.contains(id));
+            status.sharing.retain(|id| ids.contains(id));
+            status.watchers.retain(|id| ids.contains(id));
         });
         Ok(())
     }

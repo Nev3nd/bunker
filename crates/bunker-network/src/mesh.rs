@@ -7,13 +7,14 @@ use tokio::{sync::mpsc, time::timeout};
 use tokio_util::sync::CancellationToken;
 use webrtc::peer_connection::RTCPeerConnectionState;
 
-use crate::{Packet, PeerStats, Route, peer::Peer};
+use crate::{Packet, PeerStats, Route, VideoPacket, peer::Peer};
 
 #[derive(Clone)]
 pub struct Transport {
     pub loopback: bool,
     pub stun: Option<String>,
     pub audio: mpsc::Sender<Packet>,
+    pub video: mpsc::Sender<VideoPacket>,
     pub events: mpsc::Sender<Event>,
 }
 
@@ -27,6 +28,7 @@ pub enum Event {
 pub struct Link {
     pub signal: mpsc::Sender<Description>,
     pub audio: mpsc::Sender<Bytes>,
+    pub video: mpsc::Sender<Bytes>,
     stop: CancellationToken,
 }
 
@@ -40,6 +42,7 @@ impl Link {
     pub fn spawn(id: u64, offerer: bool, transport: Transport) -> Self {
         let (signal, mut descriptions) = mpsc::channel(4);
         let (audio, mut frames) = mpsc::channel(3);
+        let (video, mut video_frames) = mpsc::channel(3);
         let stop = CancellationToken::new();
         let cancel = stop.clone();
         tokio::spawn(async move {
@@ -48,6 +51,7 @@ impl Link {
                 transport.loopback,
                 transport.stun.as_deref(),
                 transport.audio,
+                transport.video,
             );
             let mut peer = match tokio::select! {
                 _ = cancel.cancelled() => return,
@@ -61,7 +65,7 @@ impl Link {
             };
             let failed = tokio::select! {
                 _ = cancel.cancelled() => false,
-                result = run(&mut peer, offerer, &transport.events, &mut descriptions, &mut frames) => result.is_err(),
+                result = run(&mut peer, offerer, &transport.events, &mut descriptions, &mut frames, &mut video_frames) => result.is_err(),
             };
             if failed {
                 let _ = transport.events.send(Event::Failed(id)).await;
@@ -71,6 +75,7 @@ impl Link {
         Self {
             signal,
             audio,
+            video,
             stop,
         }
     }
@@ -82,6 +87,7 @@ async fn run(
     events: &mpsc::Sender<Event>,
     descriptions: &mut mpsc::Receiver<Description>,
     frames: &mut mpsc::Receiver<Bytes>,
+    video_frames: &mut mpsc::Receiver<Bytes>,
 ) -> Result<()> {
     let deadline = tokio::time::sleep(Duration::from_secs(24));
     tokio::pin!(deadline);
@@ -125,6 +131,11 @@ async fn run(
             Some(frame) = frames.recv() => {
                 if peer.route.is_some() {
                     timeout(Duration::from_secs(2), peer.send(frame)).await??;
+                }
+            }
+            Some(frame) = video_frames.recv() => {
+                if peer.route.is_some() {
+                    timeout(Duration::from_secs(2), peer.send_video(frame)).await??;
                 }
             }
             _ = diagnostics.tick() => {

@@ -400,6 +400,183 @@ impl Meter {
     }
 }
 
+pub async fn video(endpoint: &str, ca: PathBuf) -> Result<()> {
+    let options = |hello| -> Result<_> {
+        Ok(Options {
+            server: server_url(endpoint)?,
+            trusted_ca: Some(ca.clone()),
+            stun: None,
+            hello,
+        })
+    };
+    let mut a = Session::spawn(
+        options(ClientMessage::Create {
+            profile: profile(0),
+        })?,
+        || {},
+    );
+    let linked = timeout(
+        Duration::from_secs(8),
+        a.status
+            .wait_for(|status| status.link.is_some() || status.error.is_some()),
+    )
+    .await??;
+    let link = linked
+        .link
+        .clone()
+        .with_context(|| linked.error.clone().unwrap_or_default())?;
+    drop(linked);
+    let invitation = Invitation::parse(&link, "")?;
+    let mut b = Session::spawn(
+        options(ClientMessage::Join {
+            profile: profile(1),
+            token: invitation.token,
+        })?,
+        || {},
+    );
+    wait_for_media(&mut a, 1).await?;
+    wait_for_media(&mut b, 1).await?;
+    let a_id = a.status.borrow().own_id.unwrap();
+    let b_id = b.status.borrow().own_id.unwrap();
+
+    let (width, height) = (320_usize, 240_usize);
+    let mut bgra = vec![0_u8; width * height * 4];
+    for y in 0..height {
+        for x in 0..width {
+            let pixel = &mut bgra[(y * width + x) * 4..];
+            pixel[0] = (x % 256) as u8;
+            pixel[1] = (y % 256) as u8;
+            pixel[2] = 96;
+            pixel[3] = 255;
+        }
+    }
+    let mut encoder = bunker_media::Encoder::new(2_000_000, 30)?;
+    let send_frames =
+        |encoder: &mut bunker_media::Encoder, session: &Session, count: usize| -> Result<()> {
+            for _ in 0..count {
+                if let Some(unit) = encoder.encode(&bgra, width as u32, height as u32)? {
+                    session.video.try_send(Bytes::from(unit))?;
+                }
+                std::thread::sleep(Duration::from_millis(33));
+            }
+            Ok(())
+        };
+
+    a.share(true);
+    timeout(
+        Duration::from_secs(8),
+        b.status.wait_for(|status| status.sharing.contains(&a_id)),
+    )
+    .await??;
+    send_frames(&mut encoder, &a, 10)?;
+    ensure!(
+        b.video_received.try_recv().is_err(),
+        "Video flowed before the viewer subscribed"
+    );
+    println!("Sharing announced; no video before subscribe");
+
+    b.watch(a_id, true);
+    timeout(
+        Duration::from_secs(8),
+        a.status.wait_for(|status| status.watchers.contains(&b_id)),
+    )
+    .await??;
+    encoder.force_keyframe();
+    send_frames(&mut encoder, &a, 60)?;
+    let mut decoder = bunker_media::Decoder::new()?;
+    let mut decoded = None;
+    let mut units = 0;
+    while let Ok(packet) = b.video_received.try_recv() {
+        units += 1;
+        if let Some(frame) = decoder.decode(&packet.data)? {
+            decoded = Some(frame);
+        }
+    }
+    let frame = decoded.context("No decoded video frame")?;
+    assert_eq!(
+        (frame.width as usize, frame.height as usize),
+        (width, height)
+    );
+    let mut error = 0_u64;
+    let (got, _) = frame.data.as_chunks::<4>();
+    let (want, _) = bgra.as_chunks::<4>();
+    for (got, want) in got.iter().zip(want) {
+        error += u64::from(got[0].abs_diff(want[2]));
+        error += u64::from(got[1].abs_diff(want[1]));
+        error += u64::from(got[2].abs_diff(want[0]));
+    }
+    let mean = error as f64 / (width * height * 3) as f64;
+    ensure!(mean < 12.0, "Decoded video diverged: mean error {mean}");
+    println!("Subscribed viewer decoded {units} H264 access units, mean error {mean:.2}");
+
+    b.watch(a_id, false);
+    timeout(
+        Duration::from_secs(8),
+        a.status.wait_for(|status| !status.watchers.contains(&b_id)),
+    )
+    .await??;
+    while b.video_received.try_recv().is_ok() {}
+    send_frames(&mut encoder, &a, 10)?;
+    ensure!(
+        b.video_received.try_recv().is_err(),
+        "Video kept flowing after unsubscribe"
+    );
+    a.share(false);
+    timeout(
+        Duration::from_secs(8),
+        b.status.wait_for(|status| !status.sharing.contains(&a_id)),
+    )
+    .await??;
+    println!("Unsubscribe stopped the video; sharing announcement withdrawn");
+    Ok(())
+}
+
+pub async fn capture(seconds: u64) -> Result<()> {
+    let grant = bunker_capture::request().await?;
+    println!("Portal granted node {} size {:?}", grant.node, grant.size);
+    let capture = bunker_capture::start(grant)?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(seconds);
+    let mut frames = 0_u64;
+    let mut bytes = 0_u64;
+    let mut started = None;
+    let mut last = None;
+    while let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) {
+        match capture.events.recv_timeout(remaining) {
+            Ok(bunker_capture::Event::Format(format)) => println!(
+                "Negotiated {}x{} {} {}/{} fps",
+                format.width,
+                format.height,
+                format.format.name(),
+                format.framerate.0,
+                format.framerate.1
+            ),
+            Ok(bunker_capture::Event::Frame(frame)) => {
+                started.get_or_insert_with(std::time::Instant::now);
+                frames += 1;
+                bytes += frame.data.len() as u64;
+                last = Some(frame);
+            }
+            Ok(bunker_capture::Event::Error(error)) => bail!(error),
+            Ok(bunker_capture::Event::Ended) => break,
+            Err(_) => break,
+        }
+    }
+    let frame = last.context("No frames captured")?;
+    let elapsed = started.unwrap().elapsed().as_secs_f64().max(0.001);
+    let fps = frames as f64 / elapsed;
+    println!(
+        "Captured frames={frames} fps={fps:.1} copy_MBps={:.1} format={} buffer={:?} {}x{} stride={}",
+        bytes as f64 / elapsed / 1e6,
+        frame.format.name(),
+        frame.buffer,
+        frame.width,
+        frame.height,
+        frame.stride
+    );
+    ensure!(fps > 1.0, "Capture stalled");
+    Ok(())
+}
+
 pub fn settings_path() -> Result<(PathBuf, Settings)> {
     let path = Settings::path()?;
     let settings = Settings::load(&path)?;

@@ -76,7 +76,7 @@ catalog! {
     Save: "Save settings", "Сохранить настройки";
     BadName: "Enter a display name of 1–32 characters.", "Введите отображаемое имя от 1 до 32 символов.";
     BadInvite: "Check the invitation link or code.", "Проверьте ссылку или код приглашения.";
-    BadServer: "Use wss://host[:port]/v2/rooms for signaling.", "Укажите адрес сигнализации в формате wss://host[:порт]/v2/rooms.";
+    BadServer: "Use wss://host[:port]/v3/rooms for signaling.", "Укажите адрес сигнализации в формате wss://host[:порт]/v3/rooms.";
     BadStun: "Use stun:host:port for STUN.", "Укажите STUN в формате stun:хост:порт.";
     Room: "Voice room", "Голосовая комната";
     RoomDirect: "Direct mode · Opus", "Режим Direct · Opus";

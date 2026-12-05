@@ -13,7 +13,9 @@ path = "src/main.rs"
 [dependencies]
 anyhow.workspace = true
 bunker-audio.workspace = true
+bunker-capture.workspace = true
 bunker-core.workspace = true
+bunker-media.workspace = true
 bunker-network.workspace = true
 bytes.workspace = true
 eframe.workspace = true

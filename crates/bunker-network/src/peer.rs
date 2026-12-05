@@ -5,10 +5,11 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use bunker_core::Description;
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
+use rtc::rtp::{codec::h264::H264Packet, packetizer::Depacketizer};
 use rtc::rtp_transceiver::rtp_sender::{
-    RTCRtpCodec, RTCRtpCodecParameters, RTCRtpCodingParameters, RTCRtpEncodingParameters,
-    RtpCodecKind,
+    RTCPFeedback, RTCRtpCodec, RTCRtpCodecParameters, RTCRtpCodingParameters,
+    RTCRtpEncodingParameters, RtpCodecKind,
 };
 use tokio::{
     sync::{mpsc, watch},
@@ -28,10 +29,12 @@ use webrtc::{
     rtp_transceiver::RtpSender,
 };
 
-use crate::{Packet, PeerStats, Route};
+use crate::{Packet, PeerStats, Route, VideoPacket};
 
 const OPUS: &str = "audio/opus";
+const H264: &str = "video/H264";
 const FRAME_TIME: Duration = Duration::from_millis(20);
+const MAX_ACCESS_UNIT: usize = 2 * 1024 * 1024;
 
 pub struct Peer {
     pub id: u64,
@@ -43,6 +46,10 @@ pub struct Peer {
     track: Arc<TrackLocalStaticSample>,
     ssrc: u32,
     payload_type: Option<u8>,
+    video_sender: Arc<dyn RtpSender>,
+    video_track: Arc<TrackLocalStaticSample>,
+    video_ssrc: u32,
+    video_payload_type: Option<u8>,
 }
 
 struct Events {
@@ -50,6 +57,7 @@ struct Events {
     gathered: watch::Sender<bool>,
     state: watch::Sender<RTCPeerConnectionState>,
     received: mpsc::Sender<Packet>,
+    video: mpsc::Sender<VideoPacket>,
 }
 
 #[async_trait::async_trait]
@@ -64,25 +72,63 @@ impl PeerConnectionEventHandler for Events {
     }
 
     async fn on_track(&self, track: Arc<dyn TrackRemote>) {
-        if track.kind().await != RtpCodecKind::Audio {
-            return;
-        }
-        let output = self.received.clone();
         let peer = self.id;
-        tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    _ = output.closed() => break,
-                    event = track.poll() => match event {
-                        Some(TrackRemoteEvent::OnRtpPacket(packet)) if (1..=1275).contains(&packet.payload.len()) => {
-                            let _ = output.try_send(Packet { peer, sequence: packet.header.sequence_number, data: packet.payload });
+        match track.kind().await {
+            RtpCodecKind::Audio => {
+                let output = self.received.clone();
+                tokio::spawn(async move {
+                    loop {
+                        tokio::select! {
+                            _ = output.closed() => break,
+                            event = track.poll() => match event {
+                                Some(TrackRemoteEvent::OnRtpPacket(packet)) if (1..=1275).contains(&packet.payload.len()) => {
+                                    let _ = output.try_send(Packet { peer, sequence: packet.header.sequence_number, data: packet.payload });
+                                }
+                                Some(TrackRemoteEvent::OnEnded) | None => break,
+                                _ => {}
+                            }
                         }
-                        Some(TrackRemoteEvent::OnEnded) | None => break,
-                        _ => {}
                     }
-                }
+                });
             }
-        });
+            RtpCodecKind::Video => {
+                let output = self.video.clone();
+                tokio::spawn(async move {
+                    let mut depacketizer = H264Packet::default();
+                    let mut unit = BytesMut::new();
+                    let mut timestamp = None;
+                    loop {
+                        tokio::select! {
+                            _ = output.closed() => break,
+                            event = track.poll() => match event {
+                                Some(TrackRemoteEvent::OnRtpPacket(packet)) => {
+                                    let next = packet.header.timestamp;
+                                    if timestamp.is_some_and(|current| current != next) {
+                                        unit.clear();
+                                    }
+                                    timestamp = Some(next);
+                                    if let Ok(nals) = depacketizer.depacketize(&packet.payload) {
+                                        unit.extend_from_slice(&nals);
+                                    }
+                                    if unit.len() > MAX_ACCESS_UNIT {
+                                        unit.clear();
+                                        timestamp = None;
+                                        continue;
+                                    }
+                                    if packet.header.marker && !unit.is_empty() {
+                                        let _ = output.try_send(VideoPacket { peer, data: unit.split().freeze() });
+                                        timestamp = None;
+                                    }
+                                }
+                                Some(TrackRemoteEvent::OnEnded) | None => break,
+                                _ => {}
+                            }
+                        }
+                    }
+                });
+            }
+            _ => {}
+        }
     }
 }
 
@@ -92,6 +138,7 @@ impl Peer {
         loopback: bool,
         stun: Option<&str>,
         received: mpsc::Sender<Packet>,
+        video: mpsc::Sender<VideoPacket>,
     ) -> Result<Self> {
         let (gather_tx, gathered) = watch::channel(false);
         let (state_tx, states) = watch::channel(RTCPeerConnectionState::New);
@@ -109,6 +156,34 @@ impl Peer {
                 payload_type: 111,
             },
             RtpCodecKind::Audio,
+        )?;
+        let h264 = RTCRtpCodec {
+            mime_type: H264.into(),
+            clock_rate: 90_000,
+            channels: 0,
+            sdp_fmtp_line: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f"
+                .into(),
+            rtcp_feedback: vec![
+                RTCPFeedback {
+                    typ: "nack".into(),
+                    parameter: String::new(),
+                },
+                RTCPFeedback {
+                    typ: "nack".into(),
+                    parameter: "pli".into(),
+                },
+                RTCPFeedback {
+                    typ: "ccm".into(),
+                    parameter: "fir".into(),
+                },
+            ],
+        };
+        media.register_codec(
+            RTCRtpCodecParameters {
+                rtp_codec: h264.clone(),
+                payload_type: 96,
+            },
+            RtpCodecKind::Video,
         )?;
         let mut ice = Vec::new();
         if let Some(url) = stun {
@@ -139,6 +214,24 @@ impl Peer {
                 }],
             ),
         )?);
+        let video_ssrc = getrandom::u32().map_err(|error| anyhow::anyhow!("{error}"))?;
+        let video_track = Arc::new(TrackLocalStaticSample::new(
+            Instant::now(),
+            rtc::media_stream::MediaStreamTrack::new(
+                "bunker".into(),
+                "screen".into(),
+                "Screen".into(),
+                RtpCodecKind::Video,
+                vec![RTCRtpEncodingParameters {
+                    rtp_coding_parameters: RTCRtpCodingParameters {
+                        ssrc: Some(video_ssrc),
+                        ..Default::default()
+                    },
+                    codec: h264,
+                    ..Default::default()
+                }],
+            ),
+        )?);
         let connection = PeerConnectionBuilder::new()
             .with_media_engine(media)
             .with_interceptor_registry(configure_rtcp_reports(Registry::new()))
@@ -153,10 +246,18 @@ impl Peer {
                 gathered: gather_tx,
                 state: state_tx,
                 received,
+                video,
             }))
             .build()
             .await?;
         let sender = match connection.add_track(track.clone()).await {
+            Ok(sender) => sender,
+            Err(error) => {
+                let _ = connection.close().await;
+                return Err(error.into());
+            }
+        };
+        let video_sender = match connection.add_track(video_track.clone()).await {
             Ok(sender) => sender,
             Err(error) => {
                 let _ = connection.close().await;
@@ -173,6 +274,10 @@ impl Peer {
             track,
             ssrc,
             payload_type: None,
+            video_sender,
+            video_track,
+            video_ssrc,
+            video_payload_type: None,
         })
     }
 
@@ -221,6 +326,17 @@ impl Peer {
                 .into_iter()
                 .find(|codec| codec.rtp_codec.mime_type.eq_ignore_ascii_case(OPUS))
                 .context("Peer did not negotiate Opus")?
+                .payload_type,
+        );
+        self.video_payload_type = Some(
+            self.video_sender
+                .get_parameters()
+                .await?
+                .rtp_parameters
+                .codecs
+                .into_iter()
+                .find(|codec| codec.rtp_codec.mime_type.eq_ignore_ascii_case(H264))
+                .context("Peer did not negotiate H264")?
                 .payload_type,
         );
         let selected = match self.sender.transport().await? {
@@ -283,6 +399,20 @@ impl Peer {
             };
             self.track
                 .write_sample(self.ssrc, payload_type, &sample, &[])
+                .await?;
+        }
+        Ok(())
+    }
+
+    pub async fn send_video(&self, data: Bytes) -> Result<()> {
+        if let Some(payload_type) = self.video_payload_type {
+            let sample = rtc::media::Sample {
+                data,
+                duration: FRAME_TIME,
+                ..rtc::media::Sample::new(Instant::now())
+            };
+            self.video_track
+                .write_sample(self.video_ssrc, payload_type, &sample, &[])
                 .await?;
         }
         Ok(())

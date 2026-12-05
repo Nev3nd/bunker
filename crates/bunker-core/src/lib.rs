@@ -8,8 +8,8 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-pub const DEFAULT_SERVER: &str = "wss://127.0.0.1:7443/v2/rooms";
-pub const ROOMS_PATH: &str = "/v2/rooms";
+pub const DEFAULT_SERVER: &str = "wss://127.0.0.1:7443/v3/rooms";
+pub const ROOMS_PATH: &str = "/v3/rooms";
 pub const AVATARS: &[&str] = &[
     "😀", "😎", "🙂", "😉", "😺", "😈", "👻", "🤖", "🦊", "🦉", "🐱", "🐶", "🐼", "🐸", "🐙", "🦄",
     "🔥", "⭐", "🌙", "☀", "⚡", "🚀", "🎮", "💎",
@@ -126,8 +126,10 @@ impl Settings {
         match fs::read_to_string(path) {
             Ok(content) => {
                 let mut settings: Self = toml::from_str(&content)?;
-                if let Some(server) = settings.server.strip_suffix("/v1/rooms") {
-                    settings.server = format!("{server}{ROOMS_PATH}");
+                for old in ["/v1/rooms", "/v2/rooms"] {
+                    if let Some(server) = settings.server.strip_suffix(old) {
+                        settings.server = format!("{server}{ROOMS_PATH}");
+                    }
                 }
                 settings.audio.normalize();
                 Ok(settings)
@@ -183,7 +185,7 @@ pub fn server_url(input: &str) -> Result<Url> {
             && url.password().is_none()
             && url.query().is_none()
             && url.fragment().is_none(),
-        "Expected wss://host[:port]/v2/rooms"
+        "Expected wss://host[:port]/v3/rooms"
     );
     Ok(url)
 }
@@ -262,9 +264,22 @@ pub struct Member {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClientMessage {
-    Create { profile: Profile },
-    Join { profile: Profile, token: String },
-    Signal { to: u64, description: Description },
+    Create {
+        profile: Profile,
+    },
+    Join {
+        profile: Profile,
+        token: String,
+    },
+    Signal {
+        to: u64,
+        description: Description,
+    },
+    /// `to == 0` broadcasts the control to every other member.
+    Media {
+        to: u64,
+        control: MediaControl,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -273,7 +288,16 @@ pub enum ServerMessage {
     Joined { id: u64, token: String },
     Roster { members: Vec<Member> },
     Signal { from: u64, description: Description },
+    Media { from: u64, control: MediaControl },
     Error { code: RoomError },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MediaControl {
+    Subscribe,
+    Unsubscribe,
+    Sharing(bool),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -333,7 +357,12 @@ mod tests {
         .unwrap();
         settings = Settings::load(&path).unwrap();
         assert_eq!(settings.name, "Лена");
-        assert_eq!(settings.server, "wss://m.example/v2/rooms");
+        assert_eq!(settings.server, "wss://m.example/v3/rooms");
+        fs::write(&path, "server = 'wss://m.example/v2/rooms'\n").unwrap();
+        assert_eq!(
+            Settings::load(&path).unwrap().server,
+            "wss://m.example/v3/rooms"
+        );
         assert!(settings.avatar.is_none());
         settings.avatar = Some("🦊".into());
         settings.language = Language::Russian;

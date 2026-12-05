@@ -15,8 +15,8 @@ use axum::{
     routing::get,
 };
 use bunker_core::{
-    ClientMessage, Description, MAX_FRAME, Member, Profile, ROOM_CAPACITY, ROOMS_PATH, RoomError,
-    ServerMessage, new_token, valid_token,
+    ClientMessage, Description, MAX_FRAME, MediaControl, Member, Profile, ROOM_CAPACITY,
+    ROOMS_PATH, RoomError, ServerMessage, new_token, valid_token,
 };
 use tokio::{
     sync::{Semaphore, mpsc},
@@ -173,6 +173,30 @@ impl Room {
 }
 
 impl Membership {
+    fn media(&self, to: u64, control: MediaControl) {
+        let registry = self.rooms.registry.lock().unwrap();
+        let Some(room) = registry.rooms.get(&self.token) else {
+            return;
+        };
+        if to == 0 {
+            for (&id, entry) in &room.members {
+                if id != self.id {
+                    let _ = entry.outgoing.try_send(ServerMessage::Media {
+                        from: self.id,
+                        control,
+                    });
+                }
+            }
+        } else if to != self.id
+            && let Some(peer) = room.members.get(&to)
+        {
+            let _ = peer.outgoing.try_send(ServerMessage::Media {
+                from: self.id,
+                control,
+            });
+        }
+    }
+
     fn signal(&self, to: u64, description: Description) {
         if to == self.id
             || !description.valid_size()
@@ -277,6 +301,7 @@ async fn session(mut socket: WebSocket, rooms: Arc<Rooms>) {
                 match frame {
                     Message::Text(payload) => match serde_json::from_str(&payload) {
                         Ok(ClientMessage::Signal { to, description }) => member.signal(to, description),
+                        Ok(ClientMessage::Media { to, control }) => member.media(to, control),
                         _ => break,
                     },
                     Message::Close(_) => break,
