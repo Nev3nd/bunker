@@ -15,6 +15,7 @@ pub struct Transport {
     pub stun: Option<String>,
     pub audio: mpsc::Sender<Packet>,
     pub video: mpsc::Sender<VideoPacket>,
+    pub system: mpsc::Sender<Packet>,
     pub events: mpsc::Sender<Event>,
 }
 
@@ -29,6 +30,7 @@ pub struct Link {
     pub signal: mpsc::Sender<Description>,
     pub audio: mpsc::Sender<Bytes>,
     pub video: mpsc::Sender<Bytes>,
+    pub system: mpsc::Sender<Bytes>,
     stop: CancellationToken,
 }
 
@@ -43,6 +45,7 @@ impl Link {
         let (signal, mut descriptions) = mpsc::channel(4);
         let (audio, mut frames) = mpsc::channel(3);
         let (video, mut video_frames) = mpsc::channel(3);
+        let (system, mut system_frames) = mpsc::channel(3);
         let stop = CancellationToken::new();
         let cancel = stop.clone();
         tokio::spawn(async move {
@@ -52,6 +55,7 @@ impl Link {
                 transport.stun.as_deref(),
                 transport.audio,
                 transport.video,
+                transport.system,
             );
             let mut peer = match tokio::select! {
                 _ = cancel.cancelled() => return,
@@ -65,7 +69,7 @@ impl Link {
             };
             let failed = tokio::select! {
                 _ = cancel.cancelled() => false,
-                result = run(&mut peer, offerer, &transport.events, &mut descriptions, &mut frames, &mut video_frames) => result.is_err(),
+                result = run(&mut peer, offerer, &transport.events, &mut descriptions, &mut frames, &mut video_frames, &mut system_frames) => result.is_err(),
             };
             if failed {
                 let _ = transport.events.send(Event::Failed(id)).await;
@@ -76,6 +80,7 @@ impl Link {
             signal,
             audio,
             video,
+            system,
             stop,
         }
     }
@@ -88,6 +93,7 @@ async fn run(
     descriptions: &mut mpsc::Receiver<Description>,
     frames: &mut mpsc::Receiver<Bytes>,
     video_frames: &mut mpsc::Receiver<Bytes>,
+    system_frames: &mut mpsc::Receiver<Bytes>,
 ) -> Result<()> {
     let deadline = tokio::time::sleep(Duration::from_secs(24));
     tokio::pin!(deadline);
@@ -136,6 +142,11 @@ async fn run(
             Some(frame) = video_frames.recv() => {
                 if peer.route.is_some() {
                     timeout(Duration::from_secs(2), peer.send_video(frame)).await??;
+                }
+            }
+            Some(frame) = system_frames.recv() => {
+                if peer.route.is_some() {
+                    timeout(Duration::from_secs(2), peer.send_system(frame)).await??;
                 }
             }
             _ = diagnostics.tick() => {

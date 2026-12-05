@@ -111,4 +111,7 @@ catalog! {
     Fps: "Frame rate", "Частота кадров";
     Bitrate: "Bitrate (kbps)", "Битрейт (кбит/с)";
     WaitingVideo: "Waiting for video…", "Ожидаем видео…";
+    SystemSound: "Stream sound", "Звук демонстрации";
+    SystemMute: "Mute stream sound", "Заглушить звук демонстрации";
+    SystemUnmute: "Unmute stream sound", "Вернуть звук демонстрации";
 }

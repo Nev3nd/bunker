@@ -24,7 +24,9 @@ CPAL колбэк сводит вход в моно и пишет PCM в пре�
 
 ## Экран и системный звук
 
-Видео идёт второй дорожкой H264 на том же PeerConnection, что и голос. Отправитель кодирует только при активных подписчиках и шлёт кадры лишь им; зритель управляет подпиской контролами `Media` протокола v3 (`subscribe`, `unsubscribe`, широковещательный `sharing`). Приёмная сторона депакетизирует RTP (FU-A/STAP-A) и собирает access units по marker-биту и timestamp. Программный openh264 собран без nasm с запасным C++-кодом; аппаратные пути и адаптация битрейта — отдельные задачи.
+Видео идёт второй дорожкой H264 на том же PeerConnection, что и голос, системный звук демонстрации — третьей дорожкой Opus с track id `system`. Отправитель кодирует только при активных подписчиках и шлёт кадры и звук лишь им; зритель управляет подпиской контролами `Media` протокола v3 (`subscribe`, `unsubscribe`, широковещательный `sharing`). Приёмная сторона депакетизирует RTP (FU-A/STAP-A) и собирает access units по marker-биту и timestamp. Дорожки различаются по track id, потому что webrtc-rs вызывает on_track при первом RTP-пакете, а не в порядке m-line. Программный openh264 собран без nasm с запасным C++-кодом; аппаратные пути и адаптация битрейта — отдельные задачи.
+
+Системный звук Linux читается из monitor дефолтного sink PipeWire (`stream.capture.sink`, выбор по metadata `default.audio.sink`), моно f32 48 кГц в SPSC-кольце. На Windows планируется WASAPI loopback выбранного render endpoint через CPAL.
 
 В Wayland сначала открыть `CreateSession → SelectSources → Start → OpenPipeWireRemote` и читать только выданные portal FD/PipeWire node. На Hyprland портал в живой сессии сообщил маску источников 7. Перед выбором энкодера нужно проверить форматы и DMA-BUF, затем измерить стоимость копирования и кодирования на целевом GPU. На Windows проверить WGC и запасной DXGI на Windows 10/11, включая игровые окна. [ScreenCast portal](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.ScreenCast.html) · [Windows Graphics Capture](https://learn.microsoft.com/en-us/windows/apps/develop/media-authoring-processing/screen-capture)
 

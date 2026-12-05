@@ -21,6 +21,9 @@ use pw::{properties::properties, spa};
 
 use crate::{BufferKind, Capture, Event, Format, Frame, PixelFormat};
 
+mod audio;
+pub use audio::start_system_audio;
+
 pub struct Grant {
     session: Session<Screencast>,
     fd: OwnedFd,

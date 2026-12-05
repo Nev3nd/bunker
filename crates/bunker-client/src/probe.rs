@@ -400,6 +400,26 @@ impl Meter {
     }
 }
 
+pub fn system_audio(seconds: u64) -> Result<()> {
+    let mut system = bunker_capture::start_system_audio()?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(seconds);
+    let mut samples = 0_usize;
+    while std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+        if let Some(error) = system.error.lock().unwrap().clone() {
+            bail!(error);
+        }
+        samples += system.capture.slots().min(FRAME);
+        let _ = next_frame(&mut system.capture);
+    }
+    println!("Sink monitor samples={samples}");
+    ensure!(
+        samples >= RATE as usize,
+        "No sustained sink monitor capture"
+    );
+    Ok(())
+}
+
 pub async fn video(endpoint: &str, ca: PathBuf) -> Result<()> {
     let options = |hello| -> Result<_> {
         Ok(Options {
@@ -508,6 +528,51 @@ pub async fn video(endpoint: &str, ca: PathBuf) -> Result<()> {
     let mean = error as f64 / (width * height * 3) as f64;
     ensure!(mean < 12.0, "Decoded video diverged: mean error {mean}");
     println!("Subscribed viewer decoded {units} H264 access units, mean error {mean:.2}");
+
+    let mut system = bunker_capture::start_system_audio()?;
+    let system_control = a.control();
+    let system_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let thread_stop = system_stop.clone();
+    let system_thread = std::thread::spawn(move || {
+        let mut sound = Encoder::new().unwrap();
+        let mut opus = [0_u8; 1275];
+        while !thread_stop.load(std::sync::atomic::Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(20));
+            if system.capture.slots() >= FRAME {
+                let pcm = next_frame(&mut system.capture);
+                if let Ok(count) = sound.encode(&pcm, &mut opus) {
+                    let _ = system_control
+                        .system
+                        .try_send(Bytes::copy_from_slice(&opus[..count]));
+                }
+            }
+        }
+    });
+    let mut system_decoder = Decoder::new()?;
+    let mut system_samples = 0_usize;
+    let mut drain = |samples: &mut usize| {
+        while let Ok(packet) = b.system_received.try_recv() {
+            let _ = system_decoder.receive(packet.sequence, &packet.data, |pcm| {
+                *samples += pcm.len();
+            });
+        }
+    };
+    for _ in 0..30 {
+        std::thread::sleep(Duration::from_millis(50));
+        drain(&mut system_samples);
+    }
+    system_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = system_thread.join();
+    let drain_deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while system_samples < RATE as usize && std::time::Instant::now() < drain_deadline {
+        drain(&mut system_samples);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    ensure!(
+        system_samples >= RATE as usize,
+        "System sound did not cross WebRTC"
+    );
+    println!("System sound crossed WebRTC: {system_samples} decoded samples");
 
     b.control().watch(a_id, false);
     timeout(

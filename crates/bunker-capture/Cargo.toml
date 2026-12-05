@@ -7,9 +7,11 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+rtrb.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ashpd.workspace = true
 libc.workspace = true
 pipewire.workspace = true
+serde_json.workspace = true
 tokio.workspace = true

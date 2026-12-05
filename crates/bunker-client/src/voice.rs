@@ -27,6 +27,8 @@ pub struct Levels {
 pub struct MemberVolume {
     pub gain: f32,
     pub muted: bool,
+    pub system_gain: f32,
+    pub system_muted: bool,
 }
 
 impl Default for MemberVolume {
@@ -34,6 +36,8 @@ impl Default for MemberVolume {
         Self {
             gain: 1.0,
             muted: false,
+            system_gain: 1.0,
+            system_muted: false,
         }
     }
 }
@@ -141,6 +145,7 @@ async fn run(
     }
     let mut encoder = Encoder::new()?;
     let mut sources = BTreeMap::<u64, Source>::new();
+    let mut system_sources = BTreeMap::<u64, Source>::new();
     let mut video_decoders = BTreeMap::<u64, bunker_media::Decoder>::new();
     let mut gate = Gate::new(audio.settings.threshold_db);
     let mut data = [0; 1275];
@@ -157,6 +162,7 @@ async fn run(
                 changed?;
                 let state = session.status.borrow_and_update().clone();
                 sources.retain(|id, _| state.routes.contains_key(id));
+                system_sources.retain(|id, _| state.routes.contains_key(id));
                 video_decoders.retain(|id, _| state.routes.contains_key(id));
                 video.lock().unwrap().retain(|id, _| state.routes.contains_key(id));
                 audio.gains.lock().unwrap().retain(|id, _| state.members.iter().any(|member| member.id == *id));
@@ -203,10 +209,31 @@ async fn run(
                         for (out, sample) in mixed.iter_mut().zip(frame) { *out += sample * gain; }
                     }
                 }
+                for (&id, source) in &mut system_sources {
+                    if let Some(frame) = source.frames.pop_front() {
+                        let gain = gains.get(&id).map_or(1.0, |volume| {
+                            if volume.system_muted { 0.0 } else { volume.system_gain }
+                        }) * audio.settings.output_gain;
+                        for (out, sample) in mixed.iter_mut().zip(frame) { *out += sample * gain; }
+                    }
+                }
                 drop(gains);
                 if let Some(devices) = devices.as_mut() && devices.playback.slots() >= FRAME {
                     for sample in mixed { let _ = devices.playback.push(sample.clamp(-1.0, 1.0)); }
                 }
+            }
+            Some(packet) = session.system_received.recv() => {
+                if !session.status.borrow().routes.contains_key(&packet.peer) { continue }
+                if let std::collections::btree_map::Entry::Vacant(slot) = system_sources.entry(packet.peer) {
+                    slot.insert(Source { decoder: Decoder::new()?, frames: VecDeque::with_capacity(4), last_spoken: None });
+                }
+                let source = system_sources.get_mut(&packet.peer).unwrap();
+                let _ = source.decoder.receive(packet.sequence, &packet.data, |pcm| {
+                    if let Ok(frame) = <PcmFrame>::try_from(pcm) {
+                        if source.frames.len() == 4 { source.frames.pop_front(); }
+                        source.frames.push_back(frame);
+                    }
+                });
             }
             Some(packet) = session.video_received.recv() => {
                 if !session.status.borrow().routes.contains_key(&packet.peer) { continue }

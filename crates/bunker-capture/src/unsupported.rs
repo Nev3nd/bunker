@@ -1,6 +1,6 @@
 use anyhow::{Result, bail};
 
-use crate::Capture;
+use crate::{Capture, SystemAudio};
 
 pub struct Grant {}
 
@@ -10,4 +10,8 @@ pub async fn request() -> Result<Grant> {
 
 pub fn start(_grant: Grant) -> Result<Capture> {
     bail!("Screen capture on this platform arrives with the Windows Graphics Capture slice")
+}
+
+pub fn start_system_audio() -> Result<SystemAudio> {
+    bail!("System sound capture on this platform arrives with the WASAPI loopback slice")
 }

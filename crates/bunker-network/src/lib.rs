@@ -89,6 +89,8 @@ pub struct Session {
     pub received: mpsc::Receiver<Packet>,
     pub video: mpsc::Sender<Bytes>,
     pub video_received: mpsc::Receiver<VideoPacket>,
+    pub system: mpsc::Sender<Bytes>,
+    pub system_received: mpsc::Receiver<Packet>,
     control: mpsc::Sender<ClientMessage>,
     stop: CancellationToken,
 }
@@ -99,6 +101,7 @@ pub struct Control {
     pub status: watch::Receiver<Status>,
     pub transmit: mpsc::Sender<Bytes>,
     pub video: mpsc::Sender<Bytes>,
+    pub system: mpsc::Sender<Bytes>,
     control: mpsc::Sender<ClientMessage>,
 }
 
@@ -128,6 +131,7 @@ impl Session {
             status: self.status.clone(),
             transmit: self.transmit.clone(),
             video: self.video.clone(),
+            system: self.system.clone(),
             control: self.control.clone(),
         }
     }
@@ -142,6 +146,8 @@ impl Session {
         let (output, received) = mpsc::channel(32);
         let (video, video_input) = mpsc::channel(3);
         let (video_output, video_received) = mpsc::channel(8);
+        let (system, system_input) = mpsc::channel(3);
+        let (system_output, system_received) = mpsc::channel(32);
         let (control, controls) = mpsc::channel(8);
         tokio::spawn(async move {
             let mut session = Runner {
@@ -151,6 +157,8 @@ impl Session {
                 output,
                 video_input,
                 video_output,
+                system_input,
+                system_output,
                 controls,
                 peers: BTreeMap::new(),
                 socket: None,
@@ -177,6 +185,8 @@ impl Session {
             received,
             video,
             video_received,
+            system,
+            system_received,
             control,
             stop,
         }
@@ -196,6 +206,8 @@ struct Runner<W> {
     output: mpsc::Sender<Packet>,
     video_input: mpsc::Receiver<Bytes>,
     video_output: mpsc::Sender<VideoPacket>,
+    system_input: mpsc::Receiver<Bytes>,
+    system_output: mpsc::Sender<Packet>,
     controls: mpsc::Receiver<ClientMessage>,
     peers: BTreeMap<u64, Link>,
     socket: Option<Socket>,
@@ -224,6 +236,7 @@ impl<W: Fn()> Runner<W> {
             stun: options.stun,
             audio: self.output.clone(),
             video: self.video_output.clone(),
+            system: self.system_output.clone(),
             events,
         };
         let mut id = None;
@@ -302,6 +315,14 @@ impl<W: Fn()> Runner<W> {
                     for id in &status.watchers {
                         if let Some(peer) = self.peers.get(id) {
                             let _ = peer.video.try_send(data.clone());
+                        }
+                    }
+                }
+                Some(data) = self.system_input.recv() => {
+                    let status = self.status.borrow();
+                    for id in &status.watchers {
+                        if let Some(peer) = self.peers.get(id) {
+                            let _ = peer.system.try_send(data.clone());
                         }
                     }
                 }

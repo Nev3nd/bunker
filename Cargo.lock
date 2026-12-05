@@ -797,6 +797,8 @@ dependencies = [
  "ashpd",
  "libc",
  "pipewire",
+ "rtrb",
+ "serde_json",
  "tokio",
 ]
 

@@ -1,7 +1,7 @@
 //! Screen capture behind one frame contract: 32-bit RGB rows, bounded queues.
 //! Linux reads only the PipeWire node granted by the ScreenCast portal.
 
-use std::sync::{Arc, atomic::AtomicBool, mpsc};
+use std::sync::{Arc, Mutex, atomic::AtomicBool, mpsc};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PixelFormat {
@@ -84,12 +84,45 @@ impl Drop for Capture {
     }
 }
 
+/// Mono f32 48 kHz monitor of the playback sink, for share system sound.
+pub struct SystemAudio {
+    pub capture: rtrb::Consumer<f32>,
+    pub error: Arc<Mutex<Option<String>>>,
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl SystemAudio {
+    pub(crate) fn new(
+        capture: rtrb::Consumer<f32>,
+        error: Arc<Mutex<Option<String>>>,
+        stop: Arc<AtomicBool>,
+        thread: std::thread::JoinHandle<()>,
+    ) -> Self {
+        Self {
+            capture,
+            error,
+            stop,
+            thread: Some(thread),
+        }
+    }
+}
+
+impl Drop for SystemAudio {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
-pub use linux::{Grant, request, start};
+pub use linux::{Grant, request, start, start_system_audio};
 
 #[cfg(not(target_os = "linux"))]
 mod unsupported;
 #[cfg(not(target_os = "linux"))]
-pub use unsupported::{Grant, request, start};
+pub use unsupported::{Grant, request, start, start_system_audio};

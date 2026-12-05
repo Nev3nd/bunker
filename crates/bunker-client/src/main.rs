@@ -17,6 +17,14 @@ fn main() -> Result<()> {
     if first == "--audio-probe" {
         return probe::devices();
     }
+    if first == "--system-probe" {
+        let seconds = args
+            .next()
+            .and_then(|value| value.into_string().ok())
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(3);
+        return probe::system_audio(seconds);
+    }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()

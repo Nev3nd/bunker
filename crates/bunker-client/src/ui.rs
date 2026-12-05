@@ -617,6 +617,22 @@ impl Bunker {
                                 {
                                     volume.muted = !volume.muted;
                                 }
+                                ui.separator();
+                                ui.label(self.t(Text::SystemSound));
+                                ui.add(
+                                    egui::Slider::new(&mut volume.system_gain, 0.0..=2.0)
+                                        .fixed_decimals(2),
+                                );
+                                if ui
+                                    .button(self.t(if volume.system_muted {
+                                        Text::SystemUnmute
+                                    } else {
+                                        Text::SystemMute
+                                    }))
+                                    .clicked()
+                                {
+                                    volume.system_muted = !volume.system_muted;
+                                }
                             });
                         });
                     });
@@ -685,6 +701,9 @@ impl Bunker {
                     }
                 }
                 ShareState::Stopped => {}
+            }
+            if let Some(error) = share.system_error.borrow().clone() {
+                ui.colored_label(WARNING, error);
             }
         }
         let sharing: Vec<u64> = state

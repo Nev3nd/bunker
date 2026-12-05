@@ -23,6 +23,7 @@ pub enum ShareState {
 
 pub struct Share {
     pub state: watch::Receiver<ShareState>,
+    pub system_error: watch::Receiver<Option<String>>,
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -44,6 +45,7 @@ pub fn start(
     wake: impl Fn() + Send + Sync + 'static,
 ) -> Result<Share> {
     let (updates, state) = watch::channel(ShareState::Requesting);
+    let (system_updates, system_error) = watch::channel(None);
     let stop = Arc::new(AtomicBool::new(false));
     let thread_stop = stop.clone();
     let handle = runtime.handle().clone();
@@ -66,11 +68,19 @@ pub fn start(
                     return;
                 }
             };
+            let system = match bunker_capture::start_system_audio() {
+                Ok(system) => Some(system),
+                Err(error) => {
+                    system_updates.send_replace(Some(error.to_string()));
+                    None
+                }
+            };
             control.share(true);
             updates.send_replace(ShareState::Active);
             wake();
             let result = run(
                 capture,
+                system,
                 settings,
                 control.clone(),
                 thread_stop,
@@ -87,6 +97,7 @@ pub fn start(
         })?;
     Ok(Share {
         state,
+        system_error,
         stop,
         thread: Some(thread),
     })
@@ -94,6 +105,7 @@ pub fn start(
 
 fn run(
     capture: bunker_capture::Capture,
+    mut system: Option<bunker_capture::SystemAudio>,
     settings: ShareSettings,
     control: Control,
     stop: Arc<AtomicBool>,
@@ -102,12 +114,31 @@ fn run(
 ) -> Result<()> {
     let mut encoder = Encoder::new(settings.bitrate_kbps * 1000, settings.fps)?;
     let mut scaler = Scaler::new();
+    let mut sound = bunker_audio::Encoder::new()?;
+    let mut opus = [0_u8; 1275];
     let mut next_frame = Instant::now();
     let mut had_watchers = false;
     let period = Duration::from_secs_f64(1.0 / f64::from(settings.fps.max(1)));
     while !stop.load(Relaxed) {
-        let Ok(event) = capture.events.recv_timeout(Duration::from_millis(100)) else {
-            continue;
+        let watchers = !control.status.borrow().watchers.is_empty();
+        if watchers && !had_watchers {
+            encoder.force_keyframe();
+        }
+        had_watchers = watchers;
+        if let Some(system) = system.as_mut()
+            && watchers
+            && system.capture.slots() >= bunker_audio::FRAME
+        {
+            let pcm = bunker_audio::next_frame(&mut system.capture);
+            if let Ok(count) = sound.encode(&pcm, &mut opus) {
+                let _ = control
+                    .system
+                    .try_send(bytes::Bytes::copy_from_slice(&opus[..count]));
+            }
+        }
+        let event = match capture.events.recv_timeout(Duration::from_millis(20)) {
+            Ok(event) => event,
+            Err(_) => continue,
         };
         let frame = match event {
             Event::Frame(frame) => frame,
@@ -119,11 +150,6 @@ fn run(
             Event::Ended => return Ok(()),
             Event::Format(_) => continue,
         };
-        let watchers = !control.status.borrow().watchers.is_empty();
-        if watchers && !had_watchers {
-            encoder.force_keyframe();
-        }
-        had_watchers = watchers;
         if !watchers {
             continue;
         }
