@@ -4,6 +4,12 @@ use crate::{Capture, SystemAudio};
 
 pub struct Grant {}
 
+impl Grant {
+    pub fn description(&self) -> String {
+        "unsupported platform".to_owned()
+    }
+}
+
 pub async fn request() -> Result<Grant> {
     bail!("Screen capture on this platform arrives with the Windows Graphics Capture slice")
 }

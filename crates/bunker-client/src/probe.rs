@@ -660,7 +660,7 @@ pub async fn video(endpoint: &str, ca: PathBuf) -> Result<()> {
 
 pub async fn capture(seconds: u64) -> Result<()> {
     let grant = bunker_capture::request().await?;
-    println!("Portal granted node {} size {:?}", grant.node, grant.size);
+    println!("Capture granted {}", grant.description());
     let capture = bunker_capture::start(grant)?;
     let deadline = std::time::Instant::now() + Duration::from_secs(seconds);
     let mut frames = 0_u64;

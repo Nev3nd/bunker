@@ -31,6 +31,12 @@ pub struct Grant {
     pub size: Option<(i32, i32)>,
 }
 
+impl Grant {
+    pub fn description(&self) -> String {
+        format!("node {} size {:?}", self.node, self.size)
+    }
+}
+
 /// Ask the portal which screen or window to share. Shows the desktop dialog.
 pub async fn request() -> Result<Grant> {
     let proxy = Screencast::new()

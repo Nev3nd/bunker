@@ -25,6 +25,17 @@ pub struct Grant {
     monitor: Monitor,
 }
 
+impl Grant {
+    pub fn description(&self) -> String {
+        format!(
+            "monitor {} {}x{}",
+            self.monitor.name().unwrap_or_default(),
+            self.monitor.width().unwrap_or_default(),
+            self.monitor.height().unwrap_or_default()
+        )
+    }
+}
+
 /// Windows Graphics Capture takes the primary monitor; the source picker
 /// arrives with the Windows UI slice.
 pub async fn request() -> Result<Grant> {
