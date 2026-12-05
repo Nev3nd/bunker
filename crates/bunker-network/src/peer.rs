@@ -236,8 +236,13 @@ impl Peer {
             {
                 Route::Relayed
             }
-            Some(_) => Route::Direct,
-            None => Route::Unknown,
+            Some(pair)
+                if ![pair.local().typ, pair.remote().typ]
+                    .contains(&RTCIceCandidateType::Unspecified) =>
+            {
+                Route::Direct
+            }
+            _ => Route::Unknown,
         });
         Ok(())
     }

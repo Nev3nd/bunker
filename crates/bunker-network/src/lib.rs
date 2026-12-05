@@ -245,6 +245,7 @@ async fn next_state(peer: &mut Option<Peer>) -> RTCPeerConnectionState {
 }
 
 async fn connect(options: &Options) -> Result<Socket> {
+    bunker_core::server_url(options.server.as_str())?;
     let mut roots = RootCertStore::empty();
     if let Some(path) = &options.trusted_ca {
         let mut file = BufReader::new(
