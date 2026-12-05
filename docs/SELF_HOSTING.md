@@ -6,7 +6,19 @@
 
 Для Compose создайте `deploy/config/server.toml` из `deploy/config.example.toml` и поместите в тот же каталог `server.pem` с цепочкой сертификатов и `key.pem`. Предоставьте чтение ключа только доверенному оператору и UID/GID 65532 контейнера. Выполните `docker compose -f deploy/docker-compose.yml up --build` после выбора машины развёртывания. Compose публикует только TCP 7443 на loopback по умолчанию. `BUNKER_BIND_IP` и `BUNKER_HOST_PORT` управляют адресом и портом хоста.
 
-На сигнализации нет медиа-портов. WebRTC-клиенты используют временные порты UDP и хост-кандидаты IPv4. Администратор настраивает firewall и доступность TCP для сигнализации. STUN можно указать на клиентах. В v0.2.0 сети, требующие TURN, могут остаться без голоса. До внешнего развёртывания нужны тесты ACL/IPv4 NAT и контроль потока новых соединений на уровне прокси или firewall.
+На сигнализации нет медиа-портов. WebRTC-клиенты используют временные порты UDP и хост-кандидаты IPv4. Администратор настраивает firewall и доступность TCP для сигнализации. STUN можно указать на клиентах. В v0.3.0 сети, требующие TURN, могут остаться без голоса и видео. До внешнего развёртывания нужны тесты ACL/IPv4 NAT и контроль потока новых соединений на уровне прокси или firewall.
+
+## Пример продакшн-развёртывания
+
+Проверено 06.12.2026 на Debian 13 (nevend.ru) с сертификатом Let's Encrypt:
+
+- Бинарник `bunker-server` из релизного архива лежит в `/opt/bunker/`, конфиг `/etc/bunker/server.toml` указывает `bind = "0.0.0.0:7443"` и копии сертификата в `/etc/bunker/tls/` (владелец root, группа сервисного пользователя `bunker`, режим 640).
+- systemd-юнит `bunker-server.service` запускает процесс от непривилегированного пользователя с `NoNewPrivileges`, `ProtectSystem=strict`, `ProtectHome`, `PrivateTmp` и `Restart=on-failure`.
+- Hook `/etc/letsencrypt/renewal-hooks/deploy/bunker.sh` копирует обновлённые сертификаты и перезапускает сервис после renew.
+- Firewall (nftables) пропускает только TCP 7443 дополнительно к уже открытым портам; медиа идёт напрямую между клиентами.
+- Проверка: `openssl s_client -connect host:7443 -servername host` и `bunker --video-probe wss://host:7443/v3/rooms /etc/ssl/certs/ca-certificates.crt`.
+
+Клиенты указывают адрес `wss://host:7443/v3/rooms` в настройках сети; поле доверенного CA остаётся пустым для публичного сертификата. Для соединения через NAT укажите обоим клиентам STUN, например `stun:stun.l.google.com:19302`.
 
 ## Server / LiveKit
 
