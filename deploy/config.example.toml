@@ -1,0 +1,5 @@
+# The Compose network publishes this listener on host loopback by default.
+bind = "0.0.0.0:7443"
+certificate = "/config/server.pem"
+private_key = "/config/key.pem"
+reconnect_grace_seconds = 30
