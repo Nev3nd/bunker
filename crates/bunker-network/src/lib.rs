@@ -93,7 +93,16 @@ pub struct Session {
     stop: CancellationToken,
 }
 
-impl Session {
+/// Cloneable handle for room controls while the call thread owns the receivers.
+#[derive(Clone)]
+pub struct Control {
+    pub status: watch::Receiver<Status>,
+    pub transmit: mpsc::Sender<Bytes>,
+    pub video: mpsc::Sender<Bytes>,
+    control: mpsc::Sender<ClientMessage>,
+}
+
+impl Control {
     pub fn share(&self, sharing: bool) {
         let _ = self.control.try_send(ClientMessage::Media {
             to: 0,
@@ -110,6 +119,17 @@ impl Session {
                 MediaControl::Unsubscribe
             },
         });
+    }
+}
+
+impl Session {
+    pub fn control(&self) -> Control {
+        Control {
+            status: self.status.clone(),
+            transmit: self.transmit.clone(),
+            video: self.video.clone(),
+            control: self.control.clone(),
+        }
     }
 }
 

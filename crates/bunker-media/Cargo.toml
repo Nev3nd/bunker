@@ -7,4 +7,5 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+fast_image_resize.workspace = true
 openh264.workspace = true

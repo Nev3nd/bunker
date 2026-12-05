@@ -79,6 +79,46 @@ impl Encoder {
     }
 }
 
+#[derive(Default)]
+pub struct Scaler {
+    resizer: fast_image_resize::Resizer,
+}
+
+impl Scaler {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Bilinear scale of packed BGRx/BGRA rows; identical sizes copy through.
+    pub fn scale(
+        &mut self,
+        bgra: &[u8],
+        width: u32,
+        height: u32,
+        target: (u32, u32),
+    ) -> Result<Vec<u8>> {
+        if (width, height) == target {
+            return Ok(bgra.to_vec());
+        }
+        let source = fast_image_resize::images::Image::from_vec_u8(
+            width,
+            height,
+            bgra.to_vec(),
+            fast_image_resize::PixelType::U8x4,
+        )?;
+        let mut destination = fast_image_resize::images::Image::new(
+            target.0,
+            target.1,
+            fast_image_resize::PixelType::U8x4,
+        );
+        let options = fast_image_resize::ResizeOptions::new().resize_alg(
+            fast_image_resize::ResizeAlg::Convolution(fast_image_resize::FilterType::Bilinear),
+        );
+        self.resizer.resize(&source, &mut destination, &options)?;
+        Ok(destination.into_vec())
+    }
+}
+
 pub struct RgbaFrame {
     pub width: u32,
     pub height: u32,
@@ -161,5 +201,17 @@ mod tests {
         }
         let mean = error as f64 / (width * height * 3) as f64;
         assert!(mean < 12.0, "mean channel error {mean}");
+    }
+
+    #[test]
+    fn scaler_halves_even_frame() {
+        let (width, height) = (64_u32, 32_u32);
+        let bgra = vec![120_u8; (width * height * 4) as usize];
+        let mut scaler = Scaler::new();
+        let scaled = scaler.scale(&bgra, width, height, (32, 16)).unwrap();
+        assert_eq!(scaled.len(), 32 * 16 * 4);
+        assert!(scaled.iter().all(|&byte| byte > 100 && byte < 140));
+        let same = scaler.scale(&bgra, width, height, (width, height)).unwrap();
+        assert_eq!(same, bgra);
     }
 }

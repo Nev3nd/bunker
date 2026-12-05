@@ -97,4 +97,18 @@ catalog! {
     Undeafen: "Enable playback", "Включить звук";
     Leave: "Leave", "Выйти";
     Error: "Connection error", "Ошибка подключения";
+    Share: "Share screen", "Демонстрация экрана";
+    StopShare: "Stop sharing", "Остановить демонстрацию";
+    SharePick: "Choose a screen or window in the portal dialog.", "Выберите экран или окно в диалоге портала.";
+    NoViewers: "Nobody is watching yet.", "Пока никто не смотрит.";
+    Watch: "Watch", "Смотреть";
+    StopWatch: "Stop watching", "Не смотреть";
+    Fullscreen: "Fullscreen", "На весь экран";
+    ExitFullscreen: "Exit fullscreen", "Выйти из полного экрана";
+    ScreenSharing: "Screen sharing", "Демонстрация экрана";
+    Resolution: "Resolution", "Разрешение";
+    NativeRes: "Native", "Исходное";
+    Fps: "Frame rate", "Частота кадров";
+    Bitrate: "Bitrate (kbps)", "Битрейт (кбит/с)";
+    WaitingVideo: "Waiting for video…", "Ожидаем видео…";
 }

@@ -1,11 +1,12 @@
 use std::{
+    collections::BTreeMap,
     path::PathBuf,
     sync::{atomic::Ordering::Relaxed, mpsc},
 };
 
 use bunker_core::{
-    AVATARS, ClientMessage, Invitation, Language, Profile, ROOM_CAPACITY, Settings, VoiceMode,
-    server_url, valid_name,
+    AVATARS, ClientMessage, Invitation, Language, Profile, ROOM_CAPACITY, Resolution, Settings,
+    VoiceMode, server_url, valid_name,
 };
 use bunker_network::{Options, Route};
 use eframe::egui::{
@@ -15,6 +16,7 @@ use tokio::runtime::Runtime;
 
 use crate::{
     locale::Text,
+    video::{self, ShareState},
     voice::{Call, MicTest},
 };
 
@@ -50,6 +52,10 @@ pub struct Bunker {
     error: Option<String>,
     copied: bool,
     call: Option<Call>,
+    share: Option<video::Share>,
+    watching: Option<u64>,
+    fullscreen: bool,
+    video_textures: BTreeMap<u64, egui::TextureHandle>,
     runtime: Runtime,
 }
 
@@ -100,6 +106,10 @@ impl Bunker {
             error: None,
             copied: false,
             call: None,
+            share: None,
+            watching: None,
+            fullscreen: false,
+            video_textures: BTreeMap::new(),
             runtime,
         }
     }
@@ -365,6 +375,30 @@ impl Bunker {
         field(ui, Text::Stun.get(language), &mut self.stun, 512);
         ui.separator();
         self.audio_settings(ui, language);
+        ui.separator();
+        ui.label(RichText::new(Text::ScreenSharing.get(language)).strong());
+        let share = &mut self.draft.share;
+        ui.label(Text::Resolution.get(language));
+        ui.horizontal_wrapped(|ui| {
+            ui.selectable_value(&mut share.resolution, Resolution::P480, "480p");
+            ui.selectable_value(&mut share.resolution, Resolution::P720, "720p");
+            ui.selectable_value(&mut share.resolution, Resolution::P1080, "1080p");
+            ui.selectable_value(
+                &mut share.resolution,
+                Resolution::Native,
+                Text::NativeRes.get(language),
+            );
+        });
+        ui.horizontal(|ui| {
+            ui.label(Text::Fps.get(language));
+            ui.selectable_value(&mut share.fps, 15, "15");
+            ui.selectable_value(&mut share.fps, 30, "30");
+            ui.selectable_value(&mut share.fps, 60, "60");
+        });
+        ui.add(
+            egui::Slider::new(&mut share.bitrate_kbps, 500..=20_000)
+                .text(Text::Bitrate.get(language)),
+        );
         if primary(ui, Text::Save.get(language)).clicked() {
             if server_url(self.draft.server.trim()).is_err() {
                 self.error = Some(Text::BadServer.get(language).into());
@@ -614,6 +648,119 @@ impl Bunker {
                 }
             });
         }
+        if state.error.is_some() {
+            self.share = None;
+        }
+        let stop_share = self.t(Text::StopShare);
+        let share_label = self.t(Text::Share);
+        ui.horizontal_wrapped(|ui| {
+            if self.share.is_some() {
+                if ui.button(stop_share).clicked() {
+                    self.share = None;
+                }
+            } else if ui.button(share_label).clicked() {
+                let ctx = ui.ctx().clone();
+                match video::start(
+                    &self.runtime,
+                    self.settings.share,
+                    call.control.clone(),
+                    move || ctx.request_repaint(),
+                ) {
+                    Ok(share) => self.share = Some(share),
+                    Err(error) => self.error = Some(error.to_string()),
+                }
+            }
+        });
+        if let Some(share) = &self.share {
+            match share.state.borrow().clone() {
+                ShareState::Requesting => {
+                    ui.label(RichText::new(self.t(Text::SharePick)).color(MUTED));
+                }
+                ShareState::Error(error) => {
+                    ui.colored_label(WARNING, error);
+                }
+                ShareState::Active => {
+                    if call.state.borrow().watchers.is_empty() {
+                        ui.label(RichText::new(self.t(Text::NoViewers)).color(MUTED));
+                    }
+                }
+                ShareState::Stopped => {}
+            }
+        }
+        let sharing: Vec<u64> = state
+            .sharing
+            .iter()
+            .copied()
+            .filter(|id| state.own_id != Some(*id))
+            .collect();
+        if let Some(id) = self.watching
+            && !state.sharing.contains(&id)
+        {
+            call.control.watch(id, false);
+            self.watching = None;
+        }
+        if !sharing.is_empty() {
+            let watch_label = self.t(Text::Watch);
+            let stop_watch = self.t(Text::StopWatch);
+            ui.horizontal_wrapped(|ui| {
+                for id in &sharing {
+                    let name = state
+                        .members
+                        .iter()
+                        .find(|member| member.id == *id)
+                        .map(|member| member.profile.name.clone())
+                        .unwrap_or_default();
+                    let active = self.watching == Some(*id);
+                    let label =
+                        format!("{name}: {}", if active { stop_watch } else { watch_label });
+                    if ui.button(label).clicked() {
+                        if active {
+                            call.control.watch(*id, false);
+                            self.watching = None;
+                        } else {
+                            if let Some(old) = self.watching {
+                                call.control.watch(old, false);
+                            }
+                            call.control.watch(*id, true);
+                            self.watching = Some(*id);
+                        }
+                    }
+                }
+            });
+        }
+        if let Some(id) = self.watching {
+            let frame = call.video.lock().unwrap().get(&id).cloned();
+            if let Some(frame) = frame {
+                let image = egui::ColorImage::from_rgba_unmultiplied(
+                    [frame.width as usize, frame.height as usize],
+                    &frame.data,
+                );
+                let texture = self.video_textures.entry(id).or_insert_with(|| {
+                    ui.ctx().load_texture(
+                        format!("video-{id}"),
+                        image.clone(),
+                        egui::TextureOptions::LINEAR,
+                    )
+                });
+                texture.set(image, egui::TextureOptions::LINEAR);
+                let aspect = frame.width as f32 / frame.height.max(1) as f32;
+                let mut width = ui.available_width().min(640.0);
+                let mut height = width / aspect;
+                if height > 360.0 {
+                    height = 360.0;
+                    width = height * aspect;
+                }
+                ui.add(egui::Image::from_texture((
+                    texture.id(),
+                    Vec2::new(width, height),
+                )));
+                if ui.button(self.t(Text::Fullscreen)).clicked() {
+                    self.fullscreen = true;
+                }
+            } else {
+                ui.label(RichText::new(self.t(Text::WaitingVideo)).color(MUTED));
+            }
+        }
         ui.add_space(12.0);
         ui.separator();
         let mut leave = false;
@@ -639,6 +786,10 @@ impl Bunker {
                 .clicked();
         });
         if leave {
+            self.share = None;
+            self.watching = None;
+            self.fullscreen = false;
+            self.video_textures.clear();
             self.call = None;
             self.go(Page::Home);
         }
@@ -691,6 +842,55 @@ impl eframe::App for Bunker {
                         );
                     });
             });
+        if self.fullscreen
+            && let Some(id) = self.watching
+            && let Some(texture) = self.video_textures.get(&id).map(|texture| texture.id())
+            && let Some((width, height)) = self.call.as_ref().and_then(|call| {
+                call.video
+                    .lock()
+                    .unwrap()
+                    .get(&id)
+                    .map(|frame| (frame.width, frame.height))
+            })
+        {
+            let mut close = false;
+            ui.ctx().show_viewport_immediate(
+                egui::ViewportId::from_hash_of("bunker-fullscreen"),
+                egui::ViewportBuilder::default()
+                    .with_title("Bunker — screen")
+                    .with_fullscreen(true),
+                |viewport_ui, _| {
+                    egui::CentralPanel::default()
+                        .frame(Frame::new().fill(BACKGROUND))
+                        .show(viewport_ui, |ui| {
+                            let size = ui.available_size();
+                            let aspect = width as f32 / height.max(1) as f32;
+                            let mut fit_w = size.x;
+                            let mut fit_h = fit_w / aspect;
+                            if fit_h > size.y {
+                                fit_h = size.y;
+                                fit_w = fit_h * aspect;
+                            }
+                            ui.centered_and_justified(|ui| {
+                                ui.add(egui::Image::from_texture((
+                                    texture,
+                                    Vec2::new(fit_w, fit_h),
+                                )));
+                            });
+                            if ui
+                                .button(Text::ExitFullscreen.get(self.settings.language))
+                                .clicked()
+                                || ui.input(|input| input.key_pressed(egui::Key::Escape))
+                            {
+                                close = true;
+                            }
+                        });
+                },
+            );
+            if close {
+                self.fullscreen = false;
+            }
+        }
     }
 }
 

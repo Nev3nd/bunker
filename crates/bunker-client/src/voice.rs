@@ -43,6 +43,8 @@ pub struct Call {
     pub levels: watch::Receiver<Levels>,
     pub controls: Arc<Controls>,
     pub gains: Arc<Mutex<BTreeMap<u64, MemberVolume>>>,
+    pub control: bunker_network::Control,
+    pub video: Arc<Mutex<BTreeMap<u64, Arc<bunker_media::RgbaFrame>>>>,
     cancel: CancellationToken,
 }
 
@@ -73,11 +75,16 @@ impl Call {
             settings,
         };
         let (updates, state) = watch::channel(Status::default());
+        let session = Session::spawn(options, || {});
+        let control = session.control();
+        let video = Arc::new(Mutex::new(BTreeMap::new()));
+        let thread_video = video.clone();
         let runtime = runtime.handle().clone();
         std::thread::Builder::new()
             .name("bunker-voice".into())
             .spawn(move || {
-                let result = runtime.block_on(run(options, &updates, &wake, audio, stop));
+                let result =
+                    runtime.block_on(run(session, &updates, &wake, audio, stop, thread_video));
                 if let Err(error) = result {
                     updates.send_modify(|status| {
                         status.routes.clear();
@@ -91,6 +98,8 @@ impl Call {
             levels,
             controls,
             gains,
+            control,
+            video,
             cancel,
         })
     }
@@ -119,19 +128,20 @@ struct Source {
 }
 
 async fn run(
-    options: Options,
+    mut session: Session,
     updates: &watch::Sender<Status>,
     wake: &impl Fn(),
     audio: AudioState,
     stop: CancellationToken,
+    video: Arc<Mutex<BTreeMap<u64, Arc<bunker_media::RgbaFrame>>>>,
 ) -> Result<()> {
     let mut devices = Some(audio.open()?);
     if stop.is_cancelled() {
         return Ok(());
     }
-    let mut session = Session::spawn(options, || {});
     let mut encoder = Encoder::new()?;
     let mut sources = BTreeMap::<u64, Source>::new();
+    let mut video_decoders = BTreeMap::<u64, bunker_media::Decoder>::new();
     let mut gate = Gate::new(audio.settings.threshold_db);
     let mut data = [0; 1275];
     let mut ticker = interval(FRAME_TIME);
@@ -147,6 +157,8 @@ async fn run(
                 changed?;
                 let state = session.status.borrow_and_update().clone();
                 sources.retain(|id, _| state.routes.contains_key(id));
+                video_decoders.retain(|id, _| state.routes.contains_key(id));
+                video.lock().unwrap().retain(|id, _| state.routes.contains_key(id));
                 audio.gains.lock().unwrap().retain(|id, _| state.members.iter().any(|member| member.id == *id));
                 let failed = state.error.is_some();
                 updates.send_replace(state);
@@ -194,6 +206,22 @@ async fn run(
                 drop(gains);
                 if let Some(devices) = devices.as_mut() && devices.playback.slots() >= FRAME {
                     for sample in mixed { let _ = devices.playback.push(sample.clamp(-1.0, 1.0)); }
+                }
+            }
+            Some(packet) = session.video_received.recv() => {
+                if !session.status.borrow().routes.contains_key(&packet.peer) { continue }
+                let decoder = match video_decoders.entry(packet.peer) {
+                    std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::btree_map::Entry::Vacant(slot) => {
+                        match bunker_media::Decoder::new() {
+                            Ok(decoder) => slot.insert(decoder),
+                            Err(_) => continue,
+                        }
+                    }
+                };
+                if let Ok(Some(frame)) = decoder.decode(&packet.data) {
+                    video.lock().unwrap().insert(packet.peer, Arc::new(frame));
+                    wake();
                 }
             }
             Some(packet) = session.received.recv() => {

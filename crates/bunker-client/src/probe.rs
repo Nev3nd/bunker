@@ -462,7 +462,7 @@ pub async fn video(endpoint: &str, ca: PathBuf) -> Result<()> {
             Ok(())
         };
 
-    a.share(true);
+    a.control().share(true);
     timeout(
         Duration::from_secs(8),
         b.status.wait_for(|status| status.sharing.contains(&a_id)),
@@ -475,7 +475,7 @@ pub async fn video(endpoint: &str, ca: PathBuf) -> Result<()> {
     );
     println!("Sharing announced; no video before subscribe");
 
-    b.watch(a_id, true);
+    b.control().watch(a_id, true);
     timeout(
         Duration::from_secs(8),
         a.status.wait_for(|status| status.watchers.contains(&b_id)),
@@ -509,7 +509,7 @@ pub async fn video(endpoint: &str, ca: PathBuf) -> Result<()> {
     ensure!(mean < 12.0, "Decoded video diverged: mean error {mean}");
     println!("Subscribed viewer decoded {units} H264 access units, mean error {mean:.2}");
 
-    b.watch(a_id, false);
+    b.control().watch(a_id, false);
     timeout(
         Duration::from_secs(8),
         a.status.wait_for(|status| !status.watchers.contains(&b_id)),
@@ -521,7 +521,7 @@ pub async fn video(endpoint: &str, ca: PathBuf) -> Result<()> {
         b.video_received.try_recv().is_err(),
         "Video kept flowing after unsubscribe"
     );
-    a.share(false);
+    a.control().share(false);
     timeout(
         Duration::from_secs(8),
         b.status.wait_for(|status| !status.sharing.contains(&a_id)),

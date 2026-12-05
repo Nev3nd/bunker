@@ -4,6 +4,7 @@ use eframe::egui;
 mod locale;
 mod probe;
 mod ui;
+mod video;
 mod voice;
 
 fn main() -> Result<()> {

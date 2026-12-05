@@ -79,6 +79,61 @@ impl AudioSettings {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Resolution {
+    P480,
+    P720,
+    P1080,
+    Native,
+}
+
+impl Resolution {
+    /// Fit the source into the preset, keeping aspect and even dimensions.
+    pub fn target(self, width: u32, height: u32) -> (u32, u32) {
+        let cap = match self {
+            Self::P480 => 480,
+            Self::P720 => 720,
+            Self::P1080 => 1080,
+            Self::Native => return (width & !1, height & !1),
+        };
+        let larger = width.max(height);
+        if larger <= cap {
+            return (width & !1, height & !1);
+        }
+        let scale = f64::from(cap) / f64::from(larger);
+        (
+            ((f64::from(width) * scale) as u32) & !1,
+            ((f64::from(height) * scale) as u32) & !1,
+        )
+    }
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ShareSettings {
+    pub resolution: Resolution,
+    pub fps: u32,
+    pub bitrate_kbps: u32,
+}
+
+impl Default for ShareSettings {
+    fn default() -> Self {
+        Self {
+            resolution: Resolution::P1080,
+            fps: 60,
+            bitrate_kbps: 10_000,
+        }
+    }
+}
+
+impl ShareSettings {
+    fn normalize(&mut self) {
+        self.fps = self.fps.clamp(1, 60);
+        self.bitrate_kbps = self.bitrate_kbps.clamp(500, 20_000);
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -89,6 +144,7 @@ pub struct Settings {
     pub trusted_ca: Option<PathBuf>,
     pub stun: Option<String>,
     pub audio: AudioSettings,
+    pub share: ShareSettings,
 }
 
 impl Default for Settings {
@@ -101,6 +157,7 @@ impl Default for Settings {
             trusted_ca: None,
             stun: None,
             audio: AudioSettings::default(),
+            share: ShareSettings::default(),
         }
     }
 }
@@ -132,6 +189,7 @@ impl Settings {
                     }
                 }
                 settings.audio.normalize();
+                settings.share.normalize();
                 Ok(settings)
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
