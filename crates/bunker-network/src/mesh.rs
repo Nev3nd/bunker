@@ -1,0 +1,140 @@
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use bunker_core::Description;
+use bytes::Bytes;
+use tokio::{sync::mpsc, time::timeout};
+use tokio_util::sync::CancellationToken;
+use webrtc::peer_connection::RTCPeerConnectionState;
+
+use crate::{Packet, PeerStats, Route, peer::Peer};
+
+#[derive(Clone)]
+pub struct Transport {
+    pub loopback: bool,
+    pub stun: Option<String>,
+    pub audio: mpsc::Sender<Packet>,
+    pub events: mpsc::Sender<Event>,
+}
+
+pub enum Event {
+    Signal(u64, Description),
+    Route(u64, Option<Route>),
+    Failed(u64),
+    Stats(u64, PeerStats),
+}
+
+pub struct Link {
+    pub signal: mpsc::Sender<Description>,
+    pub audio: mpsc::Sender<Bytes>,
+    stop: CancellationToken,
+}
+
+impl Drop for Link {
+    fn drop(&mut self) {
+        self.stop.cancel();
+    }
+}
+
+impl Link {
+    pub fn spawn(id: u64, offerer: bool, transport: Transport) -> Self {
+        let (signal, mut descriptions) = mpsc::channel(4);
+        let (audio, mut frames) = mpsc::channel(3);
+        let stop = CancellationToken::new();
+        let cancel = stop.clone();
+        tokio::spawn(async move {
+            let init = Peer::new(
+                id,
+                transport.loopback,
+                transport.stun.as_deref(),
+                transport.audio,
+            );
+            let mut peer = match tokio::select! {
+                _ = cancel.cancelled() => return,
+                peer = init => peer,
+            } {
+                Ok(peer) => peer,
+                Err(_) => {
+                    let _ = transport.events.send(Event::Failed(id)).await;
+                    return;
+                }
+            };
+            let failed = tokio::select! {
+                _ = cancel.cancelled() => false,
+                result = run(&mut peer, offerer, &transport.events, &mut descriptions, &mut frames) => result.is_err(),
+            };
+            if failed {
+                let _ = transport.events.send(Event::Failed(id)).await;
+            }
+            let _ = timeout(Duration::from_secs(1), peer.connection.close()).await;
+        });
+        Self {
+            signal,
+            audio,
+            stop,
+        }
+    }
+}
+
+async fn run(
+    peer: &mut Peer,
+    offerer: bool,
+    events: &mpsc::Sender<Event>,
+    descriptions: &mut mpsc::Receiver<Description>,
+    frames: &mut mpsc::Receiver<Bytes>,
+) -> Result<()> {
+    let deadline = tokio::time::sleep(Duration::from_secs(24));
+    tokio::pin!(deadline);
+    if offerer {
+        let offer = peer.local(true).await?;
+        events.send(Event::Signal(peer.id, offer)).await?;
+    }
+    let mut negotiated = false;
+    let mut diagnostics = tokio::time::interval(Duration::from_secs(3));
+    diagnostics.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            Some(description) = descriptions.recv() => {
+                if negotiated || matches!(description, Description::Offer(_)) == offerer {
+                    continue;
+                }
+                peer.remote(description).await?;
+                if !offerer {
+                    let answer = peer.local(false).await?;
+                    events.send(Event::Signal(peer.id, answer)).await?;
+                }
+                negotiated = true;
+            }
+            state = peer.states.changed() => {
+                state.context("WebRTC state closed")?;
+                let state = *peer.states.borrow_and_update();
+                match state {
+                    RTCPeerConnectionState::Connected => {
+                        peer.connected().await?;
+                        events.send(Event::Route(peer.id, peer.route)).await?;
+                    }
+                    RTCPeerConnectionState::Disconnected => {
+                        peer.route = None;
+                        deadline.as_mut().reset(tokio::time::Instant::now() + Duration::from_secs(20));
+                        events.send(Event::Route(peer.id, None)).await?;
+                    }
+                    RTCPeerConnectionState::Failed | RTCPeerConnectionState::Closed => bail!("WebRTC connection closed"),
+                    _ => {}
+                }
+            }
+            Some(frame) = frames.recv() => {
+                if peer.route.is_some() {
+                    timeout(Duration::from_secs(2), peer.send(frame)).await??;
+                }
+            }
+            _ = diagnostics.tick() => {
+                if peer.route.is_some()
+                    && let Ok(stats) = timeout(Duration::from_millis(250), peer.stats()).await
+                {
+                    let _ = events.try_send(Event::Stats(peer.id, stats));
+                }
+            }
+            _ = &mut deadline, if peer.route.is_none() => bail!("WebRTC connection timed out"),
+        }
+    }
+}

@@ -1,10 +1,12 @@
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, bail, ensure};
 use bunker_audio::{
     Controls, Decoder, Devices, Encoder, FRAME, FRAME_TIME, PcmFrame, RATE, next_frame,
 };
-use bunker_core::{ClientMessage, Invitation, Settings, server_url};
+use bunker_core::{
+    AVATARS, ClientMessage, Invitation, Profile, ROOM_CAPACITY, Settings, server_url,
+};
 use bunker_network::{Options, Route, Session};
 use bytes::Bytes;
 use tokio::time::{MissedTickBehavior, interval, timeout};
@@ -47,7 +49,7 @@ pub async fn direct(endpoint: &str, ca: PathBuf, device_audio: bool) -> Result<(
         })
     };
     let create = || ClientMessage::Create {
-        name: "Probe A".into(),
+        profile: profile(0),
     };
     let mut untrusted = Session::spawn(options(create(), None)?, || {});
     timeout(
@@ -77,45 +79,34 @@ pub async fn direct(endpoint: &str, ca: PathBuf, device_audio: bool) -> Result<(
     let mut b = Session::spawn(
         options(
             ClientMessage::Join {
-                name: "Probe B".into(),
+                profile: profile(1),
                 token: invitation.token.clone(),
             },
             Some(ca.clone()),
         )?,
         || {},
     );
-    wait_for_media(&mut a).await?;
-    wait_for_media(&mut b).await?;
-    let mut overflow = Session::spawn(
-        options(
-            ClientMessage::Join {
-                name: "Probe C".into(),
-                token: invitation.token,
-            },
-            Some(ca.clone()),
-        )?,
-        || {},
-    );
-    let rejected = timeout(
-        Duration::from_secs(8),
-        overflow.status.wait_for(|status| status.error.is_some()),
-    )
-    .await??;
-    ensure!(
-        rejected.error.as_deref() == Some("The room is full"),
-        "Unexpected result for third participant"
-    );
-    drop(rejected);
-    println!("WSS rejected an untrusted CA; room rejected a third participant");
-
-    let verify = |(a, b): (&mut Session, &mut Session)| -> Result<()> {
+    wait_for_media(&mut a, 1).await?;
+    wait_for_media(&mut b, 1).await?;
+    for session in [&a, &b] {
+        let state = session.status.borrow();
+        ensure!(state.members.len() == 2, "Unexpected roster");
         ensure!(
-            a.status.borrow().members.len() == 2 && b.status.borrow().members.len() == 2,
-            "Unexpected roster"
+            state
+                .members
+                .iter()
+                .any(|member| member.profile == profile(0)),
+            "Host profile missing"
         );
-        Ok(())
-    };
-    verify((&mut a, &mut b))?;
+        ensure!(
+            state
+                .members
+                .iter()
+                .any(|member| member.profile == profile(1)),
+            "Guest profile missing"
+        );
+    }
+    println!("WSS rejected an untrusted CA; both clients received the names and avatars");
     let mut devices = if device_audio {
         let controls = Arc::new(Controls::default());
         controls
@@ -188,10 +179,123 @@ pub async fn direct(endpoint: &str, ca: PathBuf, device_audio: bool) -> Result<(
     )
     .await??;
     ensure!(
-        roster.connected.is_none(),
+        roster.routes.is_empty(),
         "Peer state survived peer departure"
     );
+    drop(roster);
     println!("Peer departure returned the host to the waiting room");
+    if device_audio {
+        return Ok(());
+    }
+    let join = |profile| {
+        options(
+            ClientMessage::Join {
+                profile,
+                token: invitation.token.clone(),
+            },
+            Some(ca.clone()),
+        )
+    };
+    let mut wrong_profile = profile(1);
+    wrong_profile.avatar = Some("😀👻".into());
+    let mut invalid = Session::spawn(join(wrong_profile)?, || {});
+    let rejected = timeout(
+        Duration::from_secs(8),
+        invalid.status.wait_for(|status| status.error.is_some()),
+    )
+    .await??;
+    ensure!(
+        rejected.error.as_deref() == Some("The server rejected the request"),
+        "Invalid avatar was accepted"
+    );
+    drop(rejected);
+    drop(invalid);
+
+    let mut mesh = vec![a];
+    for index in 1..ROOM_CAPACITY {
+        mesh.push(Session::spawn(join(profile(index))?, || {}));
+    }
+    for session in &mut mesh {
+        wait_for_media(session, ROOM_CAPACITY - 1).await?;
+    }
+    let mut overflow = Session::spawn(join(profile(ROOM_CAPACITY))?, || {});
+    let rejected = timeout(
+        Duration::from_secs(8),
+        overflow.status.wait_for(|status| status.error.is_some()),
+    )
+    .await??;
+    ensure!(
+        rejected.error.as_deref() == Some("The room is full"),
+        "Unexpected result for seventh participant"
+    );
+    drop(rejected);
+    drop(overflow);
+    verify_mesh(mesh).await
+}
+
+fn profile(index: usize) -> Profile {
+    Profile {
+        name: format!("Probe {index}"),
+        avatar: Some(AVATARS[index].into()),
+    }
+}
+
+async fn verify_mesh(mut sessions: Vec<Session>) -> Result<()> {
+    let own_ids: Vec<_> = sessions
+        .iter()
+        .map(|session| session.status.borrow().own_id.unwrap())
+        .collect();
+    let frequencies: Vec<_> = (0..ROOM_CAPACITY)
+        .map(|i| 330.0 + i as f64 * 62.0)
+        .collect();
+    let mut encoders = (0..ROOM_CAPACITY)
+        .map(|_| Encoder::new())
+        .collect::<Result<Vec<_>>>()?;
+    let mut meters = vec![];
+    for (receiver, session) in sessions.iter().enumerate() {
+        let status = session.status.borrow();
+        let mut incoming = BTreeMap::new();
+        for (index, &id) in own_ids.iter().enumerate() {
+            ensure!(
+                status
+                    .members
+                    .iter()
+                    .any(|member| member.id == id && member.profile == profile(index)),
+                "Invalid mesh profile"
+            );
+            if index != receiver {
+                incoming.insert(id, Meter::new(Some(frequencies[index]))?);
+            }
+        }
+        meters.push(incoming);
+    }
+
+    let mut ticker = interval(FRAME_TIME);
+    ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    for frame in 0..120 {
+        ticker.tick().await;
+        for (index, session) in sessions.iter_mut().enumerate() {
+            let pcm = tone(frame, frequencies[index]);
+            session
+                .transmit
+                .try_send(encode(&mut encoders[index], &pcm)?)?;
+            while let Ok(packet) = session.received.try_recv() {
+                if let Some(meter) = meters[index].get_mut(&packet.peer) {
+                    meter.record(packet, None)?;
+                }
+            }
+        }
+    }
+    for meter in meters.iter().flat_map(|incoming| incoming.values()) {
+        ensure!(
+            meter.samples >= RATE as usize * 2
+                && meter.tone_amplitude / meter.samples as f64 > 0.03,
+            "Missing expected audio in one mesh direction"
+        );
+    }
+    println!(
+        "6 participants, 15 direct ICE pairs, 30 verified audio directions; invalid avatar and seventh join rejected"
+    );
     Ok(())
 }
 
@@ -209,19 +313,19 @@ fn phase(sample: usize, hz: f64) -> f64 {
     sample as f64 * hz * std::f64::consts::TAU / f64::from(RATE)
 }
 
-async fn wait_for_media(session: &mut Session) -> Result<()> {
+async fn wait_for_media(session: &mut Session, peers: usize) -> Result<()> {
     let status = timeout(
-        Duration::from_secs(20),
-        session
-            .status
-            .wait_for(|status| status.connected.is_some() || status.error.is_some()),
+        Duration::from_secs(32),
+        session.status.wait_for(|status| {
+            status.routes.len() == peers || !status.failed.is_empty() || status.error.is_some()
+        }),
     )
     .await??;
     if let Some(error) = &status.error {
         bail!("{error}")
     }
     ensure!(
-        status.connected == Some(Route::Direct),
+        status.routes.len() == peers && status.routes.values().all(|route| *route == Route::Direct),
         "ICE did not select a direct route"
     );
     Ok(())

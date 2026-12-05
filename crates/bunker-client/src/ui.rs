@@ -1,7 +1,11 @@
-use std::{path::PathBuf, sync::atomic::Ordering::Relaxed};
+use std::{
+    path::PathBuf,
+    sync::{atomic::Ordering::Relaxed, mpsc},
+};
 
 use bunker_core::{
-    ClientMessage, Invitation, Language, ROOM_CAPACITY, Settings, server_url, valid_name,
+    AVATARS, ClientMessage, Invitation, Language, Profile, ROOM_CAPACITY, Settings, VoiceMode,
+    server_url, valid_name,
 };
 use bunker_network::{Options, Route};
 use eframe::egui::{
@@ -9,7 +13,10 @@ use eframe::egui::{
 };
 use tokio::runtime::Runtime;
 
-use crate::{locale::Text, voice::Call};
+use crate::{
+    locale::Text,
+    voice::{Call, MicTest},
+};
 
 const BACKGROUND: Color32 = Color32::from_rgb(20, 23, 28);
 const PANEL: Color32 = Color32::from_rgb(30, 35, 42);
@@ -21,6 +28,7 @@ const WARNING: Color32 = Color32::from_rgb(241, 161, 142);
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
     Home,
+    Profile,
     Modes,
     Settings,
     Room,
@@ -35,6 +43,10 @@ pub struct Bunker {
     page: Page,
     invite: String,
     focus_name: bool,
+    emoji: egui::TextureHandle,
+    devices: bunker_audio::DeviceList,
+    device_scan: Option<mpsc::Receiver<anyhow::Result<bunker_audio::DeviceList>>>,
+    mic_test: Option<MicTest>,
     error: Option<String>,
     copied: bool,
     call: Option<Call>,
@@ -54,19 +66,37 @@ impl Bunker {
         visuals.extreme_bg_color = PANEL;
         visuals.selection.bg_fill = Color32::from_rgb(66, 94, 122);
         ctx.set_visuals(visuals);
+        let pixels = image::load_from_memory(include_bytes!("../../../assets/bunker-emoji.png"))
+            .expect("bundled emoji atlas")
+            .into_rgba8();
+        let size = [pixels.width() as usize, pixels.height() as usize];
+        let emoji = ctx.load_texture(
+            "emoji-avatars",
+            egui::ColorImage::from_rgba_unmultiplied(size, pixels.as_raw()),
+            egui::TextureOptions::LINEAR,
+        );
         let mut style = (*ctx.global_style()).clone();
         style.spacing.item_spacing = Vec2::new(10.0, 10.0);
         style.spacing.button_padding = Vec2::new(12.0, 8.0);
         ctx.set_global_style(style);
+        let page = if valid_name(&settings.name) {
+            Page::Home
+        } else {
+            Page::Profile
+        };
         Self {
             path,
             draft: settings.clone(),
             settings,
             ca_path: String::new(),
             stun: String::new(),
-            page: Page::Home,
+            page,
             invite,
             focus_name: true,
+            emoji,
+            devices: Default::default(),
+            device_scan: None,
+            mic_test: None,
             error: None,
             copied: false,
             call: None,
@@ -80,10 +110,27 @@ impl Bunker {
 
     fn go(&mut self, page: Page) {
         self.error = None;
+        self.mic_test = None;
         self.page = page;
     }
 
-    fn edit_settings(&mut self) {
+    fn edit_profile(&mut self) {
+        self.draft = self.settings.clone();
+        self.focus_name = true;
+        self.go(Page::Profile);
+    }
+
+    fn scan_devices(&mut self, ctx: &egui::Context) {
+        let (send, receive) = mpsc::sync_channel(1);
+        let ctx = ctx.clone();
+        self.device_scan = Some(receive);
+        std::thread::spawn(move || {
+            let _ = send.send(bunker_audio::list_devices());
+            ctx.request_repaint();
+        });
+    }
+
+    fn edit_settings(&mut self, ctx: &egui::Context) {
         self.draft = self.settings.clone();
         self.ca_path = self
             .settings
@@ -93,6 +140,7 @@ impl Bunker {
             .unwrap_or_default();
         self.stun = self.settings.stun.clone().unwrap_or_default();
         self.go(Page::Settings);
+        self.scan_devices(ctx);
     }
 
     fn keep_settings(&mut self, settings: Settings) -> bool {
@@ -104,22 +152,64 @@ impl Bunker {
         true
     }
 
-    fn persist_name(&mut self) -> bool {
-        let name = self.settings.name.trim();
-        if !valid_name(name) {
-            self.error = Some(self.t(Text::BadName).into());
-            return false;
+    fn profile(&mut self, ui: &mut Ui) {
+        let save =
+            ui.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter));
+        let new = !valid_name(&self.settings.name);
+        heading(ui, self.t(if new { Text::First } else { Text::Profile }));
+        ui.label(RichText::new(self.t(Text::ProfileNote)).color(MUTED));
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            avatar(ui, &self.emoji, &self.draft.profile(), 48.0);
+            let name_label = self.t(Text::Name);
+            ui.vertical(|ui| {
+                let name = field(ui, name_label, &mut self.draft.name, 32);
+                if self.focus_name {
+                    name.request_focus();
+                }
+                self.focus_name = false;
+            });
+        });
+        ui.add_space(8.0);
+        ui.label(self.t(Text::Avatar));
+        ui.horizontal_wrapped(|ui| {
+            for (index, &emoji) in AVATARS.iter().enumerate() {
+                let picked = self.draft.avatar.as_deref() == Some(emoji);
+                if ui
+                    .add_sized(
+                        [33.0, 32.0],
+                        Button::image(
+                            egui::Image::from_texture((self.emoji.id(), Vec2::splat(22.0)))
+                                .uv(emoji_uv(index))
+                                .alt_text(emoji),
+                        )
+                        .selected(picked),
+                    )
+                    .clicked()
+                {
+                    self.draft.avatar = Some(emoji.into());
+                }
+            }
+        });
+        if ui.button(self.t(Text::NoAvatar)).clicked() {
+            self.draft.avatar = None;
         }
-        let mut settings = self.settings.clone();
-        settings.name = name.to_owned();
-        self.keep_settings(settings)
+        if primary(ui, self.t(Text::SaveProfile)).clicked() || save {
+            self.draft.name = self.draft.name.trim().to_owned();
+            if !self.draft.profile().is_valid() {
+                self.error = Some(self.t(Text::BadName).into());
+            } else if self.keep_settings(self.draft.clone()) {
+                self.go(Page::Home);
+            }
+        }
     }
 
     fn start(&mut self, ctx: &egui::Context, join: bool) {
-        if !self.persist_name() {
+        let profile = self.settings.profile();
+        if !profile.is_valid() {
+            self.edit_profile();
             return;
         }
-        let name = self.settings.name.clone();
         let (server, hello) = if join {
             let Ok(invitation) = Invitation::parse(&self.invite, &self.settings.server) else {
                 self.error = Some(self.t(Text::BadInvite).into());
@@ -128,7 +218,7 @@ impl Bunker {
             (
                 invitation.server,
                 ClientMessage::Join {
-                    name,
+                    profile,
                     token: invitation.token,
                 },
             )
@@ -137,7 +227,7 @@ impl Bunker {
                 self.error = Some(self.t(Text::BadServer).into());
                 return;
             };
-            (server, ClientMessage::Create { name })
+            (server, ClientMessage::Create { profile })
         };
         let options = Options {
             server,
@@ -146,7 +236,12 @@ impl Bunker {
             stun: self.settings.stun.clone(),
         };
         let ctx = ctx.clone();
-        match Call::spawn(&self.runtime, options, move || ctx.request_repaint()) {
+        match Call::spawn(
+            &self.runtime,
+            options,
+            self.settings.audio.clone(),
+            move || ctx.request_repaint(),
+        ) {
             Ok(call) => {
                 self.invite.clear();
                 self.call = Some(call);
@@ -178,9 +273,10 @@ impl Bunker {
             ui.label(RichText::new("BUNKER").strong().size(17.0));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if self.page == Page::Home && ui.button(self.t(Text::Settings)).clicked() {
-                    self.edit_settings();
+                    self.edit_settings(ui.ctx());
                 }
-                if matches!(self.page, Page::Modes | Page::Settings)
+                if (matches!(self.page, Page::Modes | Page::Settings)
+                    || self.page == Page::Profile && valid_name(&self.settings.name))
                     && ui.button(self.t(Text::Back)).clicked()
                 {
                     self.go(Page::Home);
@@ -191,23 +287,19 @@ impl Bunker {
     }
 
     fn home(&mut self, ui: &mut Ui) {
-        let nameless = self.settings.name.trim().is_empty();
-        heading(ui, self.t(if nameless { Text::First } else { Text::Home }));
+        heading(ui, self.t(Text::Home));
         ui.label(RichText::new(self.t(Text::HomeNote)).color(MUTED));
-        ui.add_space(12.0);
-        let name_label = self.t(Text::Name);
-        let name = field(ui, name_label, &mut self.settings.name, 32);
-        if self.focus_name && nameless {
-            name.request_focus();
-        }
-        self.focus_name = false;
-        if name.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
-            self.persist_name();
-        }
-        ui.add_space(8.0);
-        if (primary(ui, self.t(Text::Create)).clicked()
-            || ui.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::N)))
-            && self.persist_name()
+        card(ui, |ui| {
+            ui.horizontal(|ui| {
+                avatar(ui, &self.emoji, &self.settings.profile(), 38.0);
+                ui.label(RichText::new(&self.settings.name).strong().size(17.0));
+                if ui.button(self.t(Text::Profile)).clicked() {
+                    self.edit_profile();
+                }
+            });
+        });
+        if primary(ui, self.t(Text::Create)).clicked()
+            || ui.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::N))
         {
             self.go(Page::Modes);
         }
@@ -256,8 +348,6 @@ impl Bunker {
     fn settings(&mut self, ui: &mut Ui) {
         heading(ui, self.t(Text::Settings));
         ui.label(RichText::new(self.t(Text::Identity)).strong());
-        let name = Text::Name.get(self.draft.language);
-        field(ui, name, &mut self.draft.name, 32);
         ui.horizontal(|ui| {
             ui.selectable_value(&mut self.draft.language, Language::English, "English");
             ui.selectable_value(&mut self.draft.language, Language::Russian, "Русский");
@@ -273,10 +363,10 @@ impl Bunker {
         );
         field(ui, Text::Ca.get(language), &mut self.ca_path, 1024);
         field(ui, Text::Stun.get(language), &mut self.stun, 512);
+        ui.separator();
+        self.audio_settings(ui, language);
         if primary(ui, Text::Save.get(language)).clicked() {
-            if !valid_name(self.draft.name.trim()) {
-                self.error = Some(Text::BadName.get(language).into());
-            } else if server_url(self.draft.server.trim()).is_err() {
+            if server_url(self.draft.server.trim()).is_err() {
                 self.error = Some(Text::BadServer.get(language).into());
             } else if !self.stun.trim().is_empty() && !self.stun.trim().starts_with("stun:") {
                 self.error = Some(Text::BadStun.get(language).into());
@@ -294,6 +384,101 @@ impl Bunker {
         }
     }
 
+    fn audio_settings(&mut self, ui: &mut Ui, language: Language) {
+        let t = |text: Text| text.get(language);
+        if let Some(result) = self
+            .device_scan
+            .as_ref()
+            .and_then(|scan| scan.try_recv().ok())
+        {
+            self.device_scan = None;
+            match result {
+                Ok(list) => self.devices = list,
+                Err(error) => self.error = Some(error.to_string()),
+            }
+        }
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(t(Text::Audio)).strong());
+            if ui.button(t(Text::Refresh)).clicked() {
+                self.scan_devices(ui.ctx());
+            }
+        });
+        let audio = &mut self.draft.audio;
+        device_picker(
+            ui,
+            "mic",
+            t(Text::Microphone),
+            language,
+            &self.devices.0,
+            &mut audio.input,
+        );
+        device_picker(
+            ui,
+            "speaker",
+            t(Text::Playback),
+            language,
+            &self.devices.1,
+            &mut audio.output,
+        );
+        ui.add(
+            egui::Slider::new(&mut audio.input_gain, 0.0..=2.0)
+                .text(t(Text::InputGain))
+                .fixed_decimals(2),
+        );
+        ui.add(
+            egui::Slider::new(&mut audio.output_gain, 0.0..=2.0)
+                .text(t(Text::OutputGain))
+                .fixed_decimals(2),
+        );
+        ui.horizontal_wrapped(|ui| {
+            ui.selectable_value(&mut audio.mode, VoiceMode::Open, t(Text::OpenMic));
+            ui.selectable_value(&mut audio.mode, VoiceMode::Activity, t(Text::Activity));
+            ui.selectable_value(&mut audio.mode, VoiceMode::PushToTalk, t(Text::PushToTalk));
+        });
+        match audio.mode {
+            VoiceMode::Activity => {
+                ui.add(
+                    egui::Slider::new(&mut audio.threshold_db, -70.0..=-15.0)
+                        .text(t(Text::Threshold))
+                        .fixed_decimals(0),
+                );
+            }
+            VoiceMode::PushToTalk => {
+                ui.label(t(Text::HoldV));
+            }
+            VoiceMode::Open => {}
+        }
+        if let Some(test) = &self.mic_test {
+            match &*test.level.borrow() {
+                Ok(level) => {
+                    ui.add(
+                        egui::ProgressBar::new(f32::from(*level) / 100.0)
+                            .text(t(Text::InputSignal)),
+                    );
+                }
+                Err(error) => {
+                    ui.colored_label(WARNING, error);
+                }
+            }
+            let mut listen = test.listen.load(Relaxed);
+            if ui.checkbox(&mut listen, t(Text::Monitor)).changed() {
+                test.listen.store(listen, Relaxed);
+            }
+            if listen {
+                ui.label(t(Text::Headphones));
+            }
+            if ui.button(t(Text::StopTest)).clicked() {
+                self.mic_test = None;
+            }
+        } else if ui.button(t(Text::TestMic)).clicked() {
+            let ctx = ui.ctx().clone();
+            match MicTest::start(audio.clone(), move || ctx.request_repaint()) {
+                Ok(test) => self.mic_test = Some(test),
+                Err(error) => self.error = Some(error.to_string()),
+            }
+        }
+    }
+
     fn room(&mut self, ui: &mut Ui) {
         let Some(call) = self.call.as_ref() else {
             return;
@@ -303,7 +488,7 @@ impl Bunker {
         ui.label(RichText::new(self.t(Text::RoomDirect)).color(MUTED));
         let status = if state.error.is_some() {
             Text::Error
-        } else if state.connected.is_some() {
+        } else if !state.routes.is_empty() {
             Text::Connected
         } else if state.members.len() > 1 {
             Text::ConnectingMedia
@@ -319,12 +504,18 @@ impl Bunker {
         if state.signaling_lost {
             ui.colored_label(WARNING, self.t(Text::Lost));
         }
-        if let Some(route) = state.connected {
-            ui.label(self.t(match route {
-                Route::Direct => Text::RouteDirect,
-                Route::Relayed => Text::RouteRelay,
-                Route::Unknown => Text::RouteUnknown,
-            }));
+        let levels = call.levels.borrow().clone();
+        if self.settings.audio.mode == VoiceMode::PushToTalk {
+            ui.label(self.t(Text::HoldV));
+        }
+        if !levels.backend.is_empty() {
+            ui.label(RichText::new(levels.backend).color(MUTED));
+            ui.add(
+                egui::ProgressBar::new(f32::from(levels.input_percent) / 100.0)
+                    .text(self.t(Text::InputSignal)),
+            );
+        } else if !state.routes.is_empty() {
+            ui.colored_label(WARNING, self.t(Text::AudioRecovering));
         }
         if let Some(link) = state
             .link
@@ -352,7 +543,74 @@ impl Bunker {
                     .strong(),
                 );
                 for member in &state.members {
-                    ui.label(&member.name);
+                    ui.push_id(member.id, |ui| {
+                        ui.horizontal(|ui| {
+                            avatar(ui, &self.emoji, &member.profile, 30.0);
+                            ui.label(RichText::new(&member.profile.name).strong());
+                            if state.own_id == Some(member.id) {
+                                ui.label(RichText::new(self.t(Text::You)).color(MUTED));
+                                return;
+                            }
+                            if levels.speaking.contains(&member.id) {
+                                ui.label(RichText::new(self.t(Text::Speaking)).color(ACCENT));
+                            }
+                            if let Some(route) = state.routes.get(&member.id) {
+                                ui.label(
+                                    RichText::new(self.t(match route {
+                                        Route::Direct => Text::RouteDirect,
+                                        Route::Relayed => Text::RouteRelay,
+                                        Route::Unknown => Text::RouteUnknown,
+                                    }))
+                                    .color(MUTED),
+                                );
+                            } else if state.failed.contains(&member.id) {
+                                ui.colored_label(WARNING, self.t(Text::PeerFailed));
+                            }
+                            ui.menu_button(self.t(Text::PeerGain), |ui| {
+                                let mut gains = call.gains.lock().unwrap();
+                                let volume = gains.entry(member.id).or_default();
+                                ui.add(
+                                    egui::Slider::new(&mut volume.gain, 0.0..=2.0)
+                                        .fixed_decimals(2),
+                                );
+                                if ui
+                                    .button(self.t(if volume.muted {
+                                        Text::PeerUnmute
+                                    } else {
+                                        Text::PeerMute
+                                    }))
+                                    .clicked()
+                                {
+                                    volume.muted = !volume.muted;
+                                }
+                            });
+                        });
+                    });
+                }
+            });
+        }
+        if !state.routes.is_empty() {
+            ui.collapsing(self.t(Text::Diagnostics), |ui| {
+                for member in state
+                    .members
+                    .iter()
+                    .filter(|member| state.routes.contains_key(&member.id))
+                {
+                    let stats = state.stats.get(&member.id).copied().unwrap_or_default();
+                    let ms = if self.settings.language == Language::Russian {
+                        "мс"
+                    } else {
+                        "ms"
+                    };
+                    ui.label(RichText::new(&member.profile.name).strong());
+                    ui.label(format!(
+                        "RTT {}  ·  {} {}  ·  {} {}  ·  Opus",
+                        measured(stats.rtt_ms, ms),
+                        self.t(Text::Jitter),
+                        measured(stats.jitter_ms, ms),
+                        self.t(Text::PacketLoss),
+                        measured(stats.loss_percent, "%")
+                    ));
                 }
             });
         }
@@ -388,8 +646,20 @@ impl Bunker {
 }
 
 impl eframe::App for Bunker {
+    fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        if let Some(call) = &self.call {
+            let held = ctx.input(|input| {
+                input.focused
+                    && input.viewport().minimized != Some(true)
+                    && input.key_down(egui::Key::V)
+            });
+            call.controls.ptt.store(held, Relaxed);
+        }
+    }
+
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
-        if matches!(self.page, Page::Modes | Page::Settings)
+        if (matches!(self.page, Page::Modes | Page::Settings)
+            || self.page == Page::Profile && valid_name(&self.settings.name))
             && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
         {
             self.go(Page::Home);
@@ -405,6 +675,7 @@ impl eframe::App for Bunker {
                         ui.add_space(12.0);
                         match self.page {
                             Page::Home => self.home(ui),
+                            Page::Profile => self.profile(ui),
                             Page::Modes => self.modes(ui),
                             Page::Settings => self.settings(ui),
                             Page::Room => self.room(ui),
@@ -452,4 +723,77 @@ fn card(ui: &mut Ui, draw: impl FnOnce(&mut Ui)) {
             ui.set_min_width(ui.available_width());
             draw(ui);
         });
+}
+
+fn emoji_uv(index: usize) -> egui::Rect {
+    let columns = 8;
+    let rows = AVATARS.len().div_ceil(columns);
+    let cell = Vec2::new(1.0 / columns as f32, 1.0 / rows as f32);
+    let start = egui::pos2(
+        (index % columns) as f32 * cell.x,
+        (index / columns) as f32 * cell.y,
+    );
+    egui::Rect::from_min_size(start, cell)
+}
+
+fn avatar(ui: &mut Ui, texture: &egui::TextureHandle, profile: &Profile, size: f32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), egui::Sense::hover());
+    ui.painter()
+        .circle_filled(rect.center(), size / 2.0, Color32::from_rgb(43, 61, 77));
+    let index = profile
+        .avatar
+        .as_deref()
+        .and_then(|emoji| AVATARS.iter().position(|&item| item == emoji));
+    if let Some(index) = index {
+        let bounds = egui::Rect::from_center_size(rect.center(), Vec2::splat(size * 0.66));
+        ui.painter()
+            .image(texture.id(), bounds, emoji_uv(index), Color32::WHITE);
+    } else {
+        let initial = profile
+            .name
+            .chars()
+            .next()
+            .map(|ch| ch.to_uppercase().collect::<String>());
+        ui.painter().text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            initial.as_deref().unwrap_or("●"),
+            egui::FontId::proportional(size * 0.51),
+            ACCENT,
+        );
+    }
+}
+
+fn device_picker(
+    ui: &mut Ui,
+    id: &str,
+    label: &str,
+    language: Language,
+    devices: &[bunker_audio::DeviceInfo],
+    selected: &mut Option<String>,
+) {
+    let default = Text::DefaultDevice.get(language);
+    let name = selected.as_ref().map_or(default, |id| {
+        devices
+            .iter()
+            .find(|device| &device.id == id)
+            .map_or(Text::MissingDevice.get(language), |device| {
+                device.label.as_str()
+            })
+    });
+    egui::ComboBox::from_id_salt(id)
+        .selected_text(name)
+        .show_ui(ui, |ui| {
+            ui.selectable_value(selected, None, default);
+            for device in devices {
+                ui.selectable_value(selected, Some(device.id.clone()), &device.label);
+            }
+        })
+        .response
+        .on_hover_text(label);
+    ui.label(RichText::new(label).color(MUTED).small());
+}
+
+fn measured(value: Option<f64>, unit: &str) -> String {
+    value.map_or_else(|| "—".into(), |value| format!("{value:.1} {unit}"))
 }

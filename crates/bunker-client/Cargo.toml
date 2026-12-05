@@ -17,6 +17,7 @@ bunker-core.workspace = true
 bunker-network.workspace = true
 bytes.workspace = true
 eframe.workspace = true
+image.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 url.workspace = true

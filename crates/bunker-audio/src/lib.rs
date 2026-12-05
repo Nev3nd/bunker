@@ -24,6 +24,7 @@ pub struct Controls {
     pub muted: AtomicBool,
     pub deafened: AtomicBool,
     pub device_error: AtomicBool,
+    pub ptt: AtomicBool,
 }
 
 pub struct Devices {
@@ -36,14 +37,26 @@ pub struct Devices {
 
 impl Devices {
     pub fn start(controls: Arc<Controls>) -> Result<Self> {
+        Self::open(controls, None, None)
+    }
+
+    pub fn open(
+        controls: Arc<Controls>,
+        input_id: Option<&str>,
+        output_id: Option<&str>,
+    ) -> Result<Self> {
         let host = cpal::default_host();
         let backend = host.id().name();
-        let source = host
-            .default_input_device()
-            .context("No default microphone")?;
-        let sink = host
-            .default_output_device()
-            .context("No default playback device")?;
+        let source = match input_id {
+            Some(id) => host.device_by_id(&id.parse()?),
+            None => host.default_input_device(),
+        }
+        .context("Selected microphone unavailable")?;
+        let sink = match output_id {
+            Some(id) => host.device_by_id(&id.parse()?),
+            None => host.default_output_device(),
+        }
+        .context("Selected playback device unavailable")?;
         let (input_writer, capture) = RingBuffer::new(FRAME * 4);
         let (playback, output_reader) = RingBuffer::new(FRAME * 6);
         let (input_config, input_format) = select_config(&source, true)?;
@@ -87,6 +100,67 @@ impl Devices {
             playback,
             backend,
         })
+    }
+}
+
+pub struct DeviceInfo {
+    pub id: String,
+    pub label: String,
+}
+
+pub type DeviceList = (Vec<DeviceInfo>, Vec<DeviceInfo>);
+
+pub fn list_devices() -> Result<DeviceList> {
+    let host = cpal::default_host();
+    let describe = |device: Device| -> Option<DeviceInfo> {
+        Some(DeviceInfo {
+            id: device.id().ok()?.to_string(),
+            label: device.description().ok()?.name().to_owned(),
+        })
+    };
+    Ok((
+        host.input_devices()?.filter_map(describe).collect(),
+        host.output_devices()?.filter_map(describe).collect(),
+    ))
+}
+
+pub fn rms(pcm: &[f32]) -> f32 {
+    (pcm.iter().map(|sample| sample * sample).sum::<f32>() / pcm.len().max(1) as f32).sqrt()
+}
+
+pub struct Gate {
+    threshold: f32,
+    hold: u8,
+    previous: PcmFrame,
+}
+
+impl Gate {
+    pub fn new(threshold_db: f32) -> Self {
+        Self {
+            threshold: 10.0_f32.powf(threshold_db / 20.0),
+            hold: 0,
+            previous: [0.0; FRAME],
+        }
+    }
+
+    /// Delay one frame to preserve the start of speech. Once open, hold for 200 ms.
+    pub fn apply(&mut self, pcm: PcmFrame, level: f32) -> PcmFrame {
+        let threshold = self.threshold * if self.hold > 0 { 0.63 } else { 1.0 };
+        if level >= threshold {
+            self.hold = 10;
+        }
+        let previous = std::mem::replace(&mut self.previous, pcm);
+        if self.hold > 0 {
+            self.hold -= 1;
+            previous
+        } else {
+            [0.0; FRAME]
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.hold = 0;
+        self.previous.fill(0.0);
     }
 }
 
@@ -263,5 +337,26 @@ impl Decoder {
         self.last_sequence = Some(sequence);
         play(&pcm[..count]);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gate_preserves_onset_then_closes_after_hold() {
+        let mut gate = Gate::new(-40.0);
+        let onset = [0.008; FRAME];
+        assert_eq!(gate.apply(onset, rms(&onset)), [0.0; FRAME]);
+        let voice = [0.08; FRAME];
+        assert_eq!(gate.apply(voice, rms(&voice)), onset);
+        assert_eq!(gate.apply([0.0; FRAME], 0.0), voice);
+        for _ in 0..10 {
+            gate.apply([0.001; FRAME], 0.001);
+        }
+        assert_eq!(gate.apply([0.001; FRAME], 0.001), [0.0; FRAME]);
+        gate.reset();
+        assert_eq!(gate.apply(voice, rms(&voice)), [0.0; FRAME]);
     }
 }

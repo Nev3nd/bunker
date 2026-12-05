@@ -15,8 +15,8 @@ use axum::{
     routing::get,
 };
 use bunker_core::{
-    ClientMessage, Description, MAX_FRAME, Member, ROOM_CAPACITY, RoomError, ServerMessage,
-    new_token, valid_name, valid_token,
+    ClientMessage, Description, MAX_FRAME, Member, Profile, ROOM_CAPACITY, ROOMS_PATH, RoomError,
+    ServerMessage, new_token, valid_token,
 };
 use tokio::{
     sync::{Semaphore, mpsc},
@@ -45,7 +45,7 @@ struct Room {
 }
 
 struct Entry {
-    name: String,
+    profile: Profile,
     outgoing: mpsc::Sender<ServerMessage>,
 }
 
@@ -98,12 +98,12 @@ impl Rooms {
         request: ClientMessage,
         outgoing: mpsc::Sender<ServerMessage>,
     ) -> Result<Membership, RoomError> {
-        let (name, token) = match request {
-            ClientMessage::Create { name } => (name, None),
-            ClientMessage::Join { name, token } if valid_token(&token) => (name, Some(token)),
+        let (profile, token) = match request {
+            ClientMessage::Create { profile } => (profile, None),
+            ClientMessage::Join { profile, token } if valid_token(&token) => (profile, Some(token)),
             _ => return Err(RoomError::Invalid),
         };
-        if !valid_name(&name) {
+        if !profile.is_valid() {
             return Err(RoomError::Invalid);
         }
 
@@ -144,7 +144,7 @@ impl Rooms {
             })
             .map_err(|_| RoomError::Busy)?;
         room.vacant_since = None;
-        room.members.insert(id, Entry { name, outgoing });
+        room.members.insert(id, Entry { profile, outgoing });
         room.publish_roster();
         Ok(Membership {
             rooms: self.clone(),
@@ -161,7 +161,7 @@ impl Room {
             .iter()
             .map(|(&id, entry)| Member {
                 id,
-                name: entry.name.clone(),
+                profile: entry.profile.clone(),
             })
             .collect();
         for entry in self.members.values() {
@@ -210,7 +210,7 @@ impl Drop for Membership {
 
 pub fn router(rooms: Arc<Rooms>) -> Router {
     Router::new()
-        .route("/v1/rooms", get(upgrade))
+        .route(ROOMS_PATH, get(upgrade))
         .with_state(rooms)
 }
 
@@ -251,7 +251,7 @@ async fn session(mut socket: WebSocket, rooms: Arc<Rooms>) {
     else {
         return;
     };
-    let (outgoing, mut messages) = mpsc::channel(16);
+    let (outgoing, mut messages) = mpsc::channel(32);
     let member = match serde_json::from_str(&text)
         .map_err(|_| RoomError::Invalid)
         .and_then(|request| rooms.enter(request, outgoing))
@@ -304,23 +304,36 @@ mod tests {
     #[test]
     fn room_capacity_and_grace() {
         let rooms = Arc::new(Rooms::new(Duration::from_secs(30)));
-        let name = "Test".to_owned();
+        let profile = Profile {
+            name: "Test".into(),
+            avatar: Some("🦉".into()),
+        };
         let (tx, _rx) = mpsc::channel(4);
         let host = rooms
-            .enter(ClientMessage::Create { name: name.clone() }, tx)
+            .enter(
+                ClientMessage::Create {
+                    profile: profile.clone(),
+                },
+                tx,
+            )
             .ok()
             .unwrap();
         let token = host.token.clone();
         let join = || ClientMessage::Join {
-            name: name.clone(),
+            profile: profile.clone(),
             token: token.clone(),
         };
-        let (tx, _rx2) = mpsc::channel(4);
-        let guest = rooms.enter(join(), tx).ok().unwrap();
+        let mut guests = Vec::new();
+        let mut inboxes = Vec::new();
+        for _ in 1..ROOM_CAPACITY {
+            let (tx, rx) = mpsc::channel(16);
+            guests.push(rooms.enter(join(), tx).ok().unwrap());
+            inboxes.push(rx);
+        }
         let (tx, _rx3) = mpsc::channel(4);
         assert!(matches!(rooms.enter(join(), tx), Err(RoomError::Full)));
         drop(host);
-        drop(guest);
+        drop(guests);
         let (tx, _rx4) = mpsc::channel(4);
         let returning = rooms.enter(join(), tx).ok().unwrap();
         drop(returning);

@@ -3,7 +3,7 @@ members = ["crates/*"]
 resolver = "3"
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT OR Apache-2.0"
@@ -22,6 +22,7 @@ directories = "6"
 eframe = { version = "0.38.0", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "wayland", "wgpu", "x11"] }
 futures-util = "0.3"
 getrandom = "0.4"
+image = { version = "0.25", default-features = false, features = ["png"] }
 livekit = { version = "0.12.2", features = ["rustls-tls-webpki-roots"] }
 opus = "0.4"
 rtrb = "0.3"

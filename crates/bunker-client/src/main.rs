@@ -9,6 +9,10 @@ mod voice;
 fn main() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
     let first = args.next().unwrap_or_default();
+    if first == "--version" {
+        println!("Bunker {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
     if first == "--audio-probe" {
         return probe::devices();
     }

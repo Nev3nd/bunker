@@ -1,9 +1,16 @@
-use std::{future::pending, io::BufReader, net::IpAddr, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    future::pending,
+    io::BufReader,
+    net::IpAddr,
+    path::PathBuf,
+    sync::Arc,
+    time::Duration,
+};
 
 use anyhow::{Context, Result, bail, ensure};
 use bunker_core::{
-    ClientMessage, Description, Invitation, MAX_FRAME, Member, RoomError, ServerMessage,
-    valid_token,
+    ClientMessage, Invitation, MAX_FRAME, Member, RoomError, ServerMessage, valid_token,
 };
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
@@ -19,10 +26,9 @@ use tokio_tungstenite::{
 };
 use tokio_util::sync::CancellationToken;
 use url::{Host, Url};
-use webrtc::peer_connection::RTCPeerConnectionState;
-
+mod mesh;
 mod peer;
-use peer::Peer;
+use mesh::{Event, Link, Transport};
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 const IO_TIMEOUT: Duration = Duration::from_secs(6);
@@ -41,6 +47,13 @@ pub enum Route {
     Relayed,
 }
 
+#[derive(Clone, Copy, Default)]
+pub struct PeerStats {
+    pub rtt_ms: Option<f64>,
+    pub jitter_ms: Option<f64>,
+    pub loss_percent: Option<f64>,
+}
+
 pub struct Packet {
     pub peer: u64,
     pub sequence: u16,
@@ -51,7 +64,10 @@ pub struct Packet {
 pub struct Status {
     pub link: Option<String>,
     pub members: Vec<Member>,
-    pub connected: Option<Route>,
+    pub own_id: Option<u64>,
+    pub routes: BTreeMap<u64, Route>,
+    pub failed: BTreeSet<u64>,
+    pub stats: BTreeMap<u64, PeerStats>,
     pub signaling_lost: bool,
     pub error: Option<String>,
 }
@@ -69,14 +85,14 @@ impl Session {
         let cancel = stop.clone();
         let (status_tx, status) = watch::channel(Status::default());
         let (transmit, input) = mpsc::channel(3);
-        let (output, received) = mpsc::channel(8);
+        let (output, received) = mpsc::channel(32);
         tokio::spawn(async move {
             let mut session = Runner {
                 status: status_tx,
                 wake,
                 input,
                 output,
-                peer: None,
+                peers: BTreeMap::new(),
                 socket: None,
             };
             let result = tokio::select! {
@@ -84,10 +100,11 @@ impl Session {
                 _ = cancel.cancelled() => Ok(()),
             };
             session.update(|status| {
-                status.connected = None;
+                status.routes.clear();
+                status.stats.clear();
                 status.error = result.err().map(|error| error.to_string());
             });
-            session.close_peer().await;
+            session.peers.clear();
             if let Some(mut socket) = session.socket {
                 let _ = timeout(Duration::from_secs(1), socket.close(None)).await;
             }
@@ -112,7 +129,7 @@ struct Runner<W> {
     wake: W,
     input: mpsc::Receiver<Bytes>,
     output: mpsc::Sender<Packet>,
-    peer: Option<Peer>,
+    peers: BTreeMap<u64, Link>,
     socket: Option<Socket>,
 }
 
@@ -120,12 +137,6 @@ impl<W: Fn()> Runner<W> {
     fn update(&self, update: impl FnOnce(&mut Status)) {
         self.status.send_modify(update);
         (self.wake)();
-    }
-
-    async fn close_peer(&mut self) {
-        if let Some(peer) = self.peer.take() {
-            let _ = timeout(Duration::from_secs(1), peer.connection.close()).await;
-        }
     }
 
     async fn run(&mut self, options: Options) -> Result<()> {
@@ -139,17 +150,21 @@ impl<W: Fn()> Runner<W> {
             Some(Host::Domain(host)) => host.eq_ignore_ascii_case("localhost"),
             None => false,
         };
+        let (events, mut peer_events) = mpsc::channel(32);
+        let transport = Transport {
+            loopback,
+            stun: options.stun,
+            audio: self.output.clone(),
+            events,
+        };
         let mut id = None;
         let mut last_signal = tokio::time::Instant::now();
         let mut timer = tokio::time::interval(Duration::from_secs(5));
-        let mut negotiation_started = None;
         loop {
             tokio::select! {
                 message = read(&mut self.socket) => {
                     let Some(message) = message else {
-                        ensure!(self.status.borrow().connected.is_some(), "Signaling connection closed");
-                        self.socket = None;
-                        self.update(|status| status.signaling_lost = true);
+                        self.lose_signaling()?;
                         continue;
                     };
                     last_signal = tokio::time::Instant::now();
@@ -157,37 +172,15 @@ impl<W: Fn()> Runner<W> {
                         Some(ServerMessage::Joined { id: member_id, token }) if id.is_none() && valid_token(&token) => {
                             id = Some(member_id);
                             let link = Invitation { server: options.server.clone(), token }.link();
-                            self.update(|status| status.link = Some(link));
+                            self.update(|status| {
+                                status.link = Some(link);
+                                status.own_id = Some(member_id);
+                            });
                         }
-                        Some(ServerMessage::Roster { members }) => {
-                            let own = id.context("Unexpected roster")?;
-                            ensure!(members.len() <= bunker_core::ROOM_CAPACITY
-                                && members.iter().any(|member| member.id == own)
-                                && members.iter().all(|member| bunker_core::valid_name(&member.name)), "Invalid roster");
-                            let other = members.iter().find(|member| member.id != own).map(|member| member.id);
-                            if other != self.peer.as_ref().map(|peer| peer.id) {
-                                self.close_peer().await;
-                                self.update(|status| status.connected = None);
-                                negotiation_started = None;
-                                if let Some(other) = other {
-                                    negotiation_started = Some(tokio::time::Instant::now());
-                                    self.peer = Some(Peer::new(other, loopback, options.stun.as_deref(), self.output.clone()).await?);
-                                    if own < other {
-                                        let description = self.peer.as_mut().unwrap().local(true).await?;
-                                        write(self.socket.as_mut().unwrap(), ClientMessage::Signal { to: other, description }).await?;
-                                    }
-                                }
-                            }
-                            self.update(|status| status.members = members);
-                        }
+                        Some(ServerMessage::Roster { members }) => self.roster(members, id.context("Unexpected roster")?, &transport)?,
                         Some(ServerMessage::Signal { from, description }) if description.valid_size() => {
-                            if let Some(peer) = self.peer.as_mut().filter(|peer| peer.id == from) {
-                                let offer = matches!(description, Description::Offer(_));
-                                peer.remote(description).await?;
-                                if offer {
-                                    let description = peer.local(false).await?;
-                                    write(self.socket.as_mut().unwrap(), ClientMessage::Signal { to: from, description }).await?;
-                                }
+                            if let Some(peer) = self.peers.get(&from) {
+                                let _ = peer.signal.try_send(description);
                             }
                         }
                         Some(ServerMessage::Error { code }) => bail!("{}", match code {
@@ -200,48 +193,77 @@ impl<W: Fn()> Runner<W> {
                         _ => bail!("Unexpected signaling message"),
                     }
                 }
-                state = next_state(&mut self.peer) => match state {
-                    RTCPeerConnectionState::Connected => {
-                        let peer = self.peer.as_mut().unwrap();
-                        peer.connected().await?;
-                        let route = peer.route;
-                        self.update(|status| status.connected = route);
-                        negotiation_started = None;
+                Some(event) = peer_events.recv() => match event {
+                    Event::Signal(to, description) if self.peers.contains_key(&to) => {
+                        if let Some(socket) = self.socket.as_mut()
+                            && write(socket, ClientMessage::Signal { to, description }).await.is_err()
+                        {
+                            self.lose_signaling()?;
+                        }
                     }
-                    RTCPeerConnectionState::Disconnected => {
-                        self.update(|status| status.connected = None);
-                        negotiation_started = Some(tokio::time::Instant::now());
-                    }
-                    RTCPeerConnectionState::Failed | RTCPeerConnectionState::Closed => bail!("WebRTC connection closed"),
+                    Event::Route(peer, route) if self.peers.contains_key(&peer) => self.update(|status| {
+                        if let Some(route) = route { status.routes.insert(peer, route); }
+                        else { status.routes.remove(&peer); status.stats.remove(&peer); }
+                    }),
+                    Event::Stats(peer, stats) if self.peers.contains_key(&peer) => self.update(|status| { status.stats.insert(peer, stats); }),
+                    Event::Failed(peer) if self.peers.contains_key(&peer) => self.update(|status| {
+                        status.routes.remove(&peer);
+                        status.stats.remove(&peer);
+                        status.failed.insert(peer);
+                    }),
                     _ => {}
                 },
                 Some(data) = self.input.recv() => {
-                    if self.status.borrow().connected.is_some() && let Some(peer) = &self.peer {
-                        timeout(IO_TIMEOUT, peer.send(data)).await??;
+                    let status = self.status.borrow();
+                    for id in status.routes.keys() {
+                        if let Some(peer) = self.peers.get(id) {
+                            let _ = peer.audio.try_send(data.clone());
+                        }
                     }
                 }
                 _ = &mut deadline, if id.is_none() => bail!("Signaling did not confirm room entry"),
                 _ = timer.tick() => {
-                    ensure!(!negotiation_started.is_some_and(|start| start.elapsed() >= Duration::from_secs(20)),
-                        "WebRTC connection timed out");
                     if self.socket.is_some() && last_signal.elapsed() >= Duration::from_secs(35) {
-                        ensure!(self.status.borrow().connected.is_some(), "Signaling connection timed out");
-                        self.socket = None;
-                        self.update(|status| status.signaling_lost = true);
+                        self.lose_signaling()?;
                     }
                 }
             }
         }
     }
-}
 
-async fn next_state(peer: &mut Option<Peer>) -> RTCPeerConnectionState {
-    if let Some(peer) = peer
-        && peer.states.changed().await.is_ok()
-    {
-        return *peer.states.borrow_and_update();
+    fn roster(&mut self, members: Vec<Member>, own: u64, transport: &Transport) -> Result<()> {
+        let ids: BTreeSet<_> = members.iter().map(|member| member.id).collect();
+        ensure!(
+            ids.len() == members.len()
+                && members.len() <= bunker_core::ROOM_CAPACITY
+                && ids.contains(&own)
+                && members.iter().all(|member| member.profile.is_valid()),
+            "Invalid roster"
+        );
+        self.peers.retain(|id, _| ids.contains(id));
+        for id in ids.iter().copied().filter(|id| *id != own) {
+            self.peers
+                .entry(id)
+                .or_insert_with(|| Link::spawn(id, own < id, transport.clone()));
+        }
+        self.update(|status| {
+            status.members = members;
+            status.routes.retain(|id, _| ids.contains(id));
+            status.stats.retain(|id, _| ids.contains(id));
+            status.failed.retain(|id| ids.contains(id));
+        });
+        Ok(())
     }
-    pending().await
+
+    fn lose_signaling(&mut self) -> Result<()> {
+        ensure!(
+            !self.status.borrow().routes.is_empty(),
+            "Signaling connection closed"
+        );
+        self.socket = None;
+        self.update(|status| status.signaling_lost = true);
+        Ok(())
+    }
 }
 
 async fn connect(options: &Options) -> Result<Socket> {

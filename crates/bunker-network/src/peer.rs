@@ -22,12 +22,13 @@ use webrtc::{
     peer_connection::{
         MediaEngine, PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler,
         RTCConfigurationBuilder, RTCIceCandidateType, RTCIceGatheringState, RTCIceServer,
-        RTCPeerConnectionState, RTCSessionDescription,
+        RTCPeerConnectionState, RTCSessionDescription, Registry, StatsSelector,
+        configure_rtcp_reports,
     },
     rtp_transceiver::RtpSender,
 };
 
-use crate::{Packet, Route};
+use crate::{Packet, PeerStats, Route};
 
 const OPUS: &str = "audio/opus";
 const FRAME_TIME: Duration = Duration::from_millis(20);
@@ -140,6 +141,7 @@ impl Peer {
         )?);
         let connection = PeerConnectionBuilder::new()
             .with_media_engine(media)
+            .with_interceptor_registry(configure_rtcp_reports(Registry::new()))
             .with_udp_addrs(vec![if loopback { "127.0.0.1:0" } else { "0.0.0.0:0" }])
             .with_configuration(
                 RTCConfigurationBuilder::default()
@@ -245,6 +247,31 @@ impl Peer {
             _ => Route::Unknown,
         });
         Ok(())
+    }
+
+    pub async fn stats(&self) -> PeerStats {
+        let report = self
+            .connection
+            .get_stats(Instant::now(), StatsSelector::None)
+            .await;
+        let mut stats = PeerStats::default();
+        if let Some(transport) = report.transport()
+            && let Some(pair) = report
+                .candidate_pairs()
+                .find(|pair| pair.stats.id == transport.selected_candidate_pair_id)
+            && pair.responses_received != 0
+        {
+            stats.rtt_ms = Some(pair.current_round_trip_time * 1000.0);
+        }
+        if let Some(stream) = report.inbound_rtp_streams().next() {
+            let rx = &stream.received_rtp_stream_stats;
+            if rx.packets_received != 0 {
+                let lost = rx.packets_lost.max(0) as f64;
+                stats.jitter_ms = Some(rx.jitter * 1000.0);
+                stats.loss_percent = Some(100.0 * lost / (rx.packets_received as f64 + lost));
+            }
+        }
+        stats
     }
 
     pub async fn send(&self, data: Bytes) -> Result<()> {

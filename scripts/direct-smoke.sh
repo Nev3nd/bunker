@@ -26,4 +26,4 @@ if [[ -z $endpoint ]]; then
   cat "$work/server.log" >&2
   exit 1
 fi
-"$bin/bunker" --direct-probe "wss://$endpoint/v1/rooms" "$work/ca.pem" "$@"
+"$bin/bunker" --direct-probe "wss://$endpoint/v2/rooms" "$work/ca.pem" "$@"

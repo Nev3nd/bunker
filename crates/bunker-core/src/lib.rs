@@ -8,8 +8,13 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-pub const DEFAULT_SERVER: &str = "wss://127.0.0.1:7443/v1/rooms";
-pub const ROOM_CAPACITY: usize = 2;
+pub const DEFAULT_SERVER: &str = "wss://127.0.0.1:7443/v2/rooms";
+pub const ROOMS_PATH: &str = "/v2/rooms";
+pub const AVATARS: &[&str] = &[
+    "😀", "😎", "🙂", "😉", "😺", "😈", "👻", "🤖", "🦊", "🦉", "🐱", "🐶", "🐼", "🐸", "🐙", "🦄",
+    "🔥", "⭐", "🌙", "☀", "⚡", "🚀", "🎮", "💎",
+];
+pub const ROOM_CAPACITY: usize = 6;
 pub const MAX_FRAME: usize = 24 * 1024;
 pub const MAX_SDP: usize = 16 * 1024;
 
@@ -21,29 +26,93 @@ pub enum Language {
     Russian,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VoiceMode {
+    Open,
+    #[default]
+    Activity,
+    PushToTalk,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AudioSettings {
+    pub input: Option<String>,
+    pub output: Option<String>,
+    pub input_gain: f32,
+    pub output_gain: f32,
+    pub threshold_db: f32,
+    pub mode: VoiceMode,
+}
+
+impl Default for AudioSettings {
+    fn default() -> Self {
+        Self {
+            input: None,
+            output: None,
+            input_gain: 1.0,
+            output_gain: 1.0,
+            threshold_db: -45.0,
+            mode: VoiceMode::Activity,
+        }
+    }
+}
+
+impl AudioSettings {
+    fn normalize(&mut self) {
+        self.input_gain = if self.input_gain.is_finite() {
+            self.input_gain.clamp(0.0, 2.0)
+        } else {
+            1.0
+        };
+        self.output_gain = if self.output_gain.is_finite() {
+            self.output_gain.clamp(0.0, 2.0)
+        } else {
+            1.0
+        };
+        self.threshold_db = if self.threshold_db.is_finite() {
+            self.threshold_db.clamp(-70.0, -15.0)
+        } else {
+            -45.0
+        };
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub name: String,
+    pub avatar: Option<String>,
     pub language: Language,
     pub server: String,
     pub trusted_ca: Option<PathBuf>,
     pub stun: Option<String>,
+    pub audio: AudioSettings,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
             name: String::new(),
+            avatar: None,
             language: Language::English,
             server: DEFAULT_SERVER.into(),
             trusted_ca: None,
             stun: None,
+            audio: AudioSettings::default(),
         }
     }
 }
 
 impl Settings {
+    pub fn profile(&self) -> Profile {
+        Profile {
+            name: self.name.clone(),
+            avatar: self.avatar.clone(),
+        }
+    }
+
     pub fn path() -> Result<PathBuf> {
         if let Some(path) = std::env::var_os("BUNKER_SETTINGS") {
             return Ok(path.into());
@@ -55,7 +124,14 @@ impl Settings {
 
     pub fn load(path: &Path) -> Result<Self> {
         match fs::read_to_string(path) {
-            Ok(content) => Ok(toml::from_str(&content)?),
+            Ok(content) => {
+                let mut settings: Self = toml::from_str(&content)?;
+                if let Some(server) = settings.server.strip_suffix("/v1/rooms") {
+                    settings.server = format!("{server}{ROOMS_PATH}");
+                }
+                settings.audio.normalize();
+                Ok(settings)
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(error) => Err(error.into()),
         }
@@ -102,12 +178,12 @@ pub fn server_url(input: &str) -> Result<Url> {
     ensure!(
         url.scheme() == "wss"
             && url.host().is_some()
-            && url.path() == "/v1/rooms"
+            && url.path() == ROOMS_PATH
             && url.username().is_empty()
             && url.password().is_none()
             && url.query().is_none()
             && url.fragment().is_none(),
-        "Expected wss://host[:port]/v1/rooms"
+        "Expected wss://host[:port]/v2/rooms"
     );
     Ok(url)
 }
@@ -161,16 +237,33 @@ impl Invitation {
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Profile {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar: Option<String>,
+}
+
+impl Profile {
+    pub fn is_valid(&self) -> bool {
+        valid_name(&self.name)
+            && self
+                .avatar
+                .as_deref()
+                .is_none_or(|emoji| AVATARS.contains(&emoji))
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Member {
     pub id: u64,
-    pub name: String,
+    pub profile: Profile,
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClientMessage {
-    Create { name: String },
-    Join { name: String, token: String },
+    Create { profile: Profile },
+    Join { profile: Profile, token: String },
     Signal { to: u64, description: Description },
 }
 
@@ -222,7 +315,7 @@ mod tests {
         let decoded = Invitation::parse(&invite.link(), "").unwrap();
         assert_eq!(decoded.server, invite.server);
         assert!(decoded.token == invite.token);
-        assert!(Invitation::parse(&invite.token, "ws://localhost/v1/rooms").is_err());
+        assert!(Invitation::parse(&invite.token, "ws://localhost/v2/rooms").is_err());
         assert!(Invitation::parse(&format!("{}&server=a", invite.link()), "").is_err());
     }
 
@@ -232,13 +325,32 @@ mod tests {
         let path = directory.path().join("nested/settings.toml");
         let mut settings = Settings::load(&path).unwrap();
         assert!(settings.name.is_empty());
-        settings.name = "Лена".into();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(
+            &path,
+            "name = 'Лена'\nserver = 'wss://m.example/v1/rooms'\n",
+        )
+        .unwrap();
+        settings = Settings::load(&path).unwrap();
+        assert_eq!(settings.name, "Лена");
+        assert_eq!(settings.server, "wss://m.example/v2/rooms");
+        assert!(settings.avatar.is_none());
+        settings.avatar = Some("🦊".into());
         settings.language = Language::Russian;
         settings.save(&path).unwrap();
         settings.name = "Аня".into();
         settings.save(&path).unwrap();
         let loaded = Settings::load(&path).unwrap();
         assert_eq!(loaded.name, "Аня");
+        assert_eq!(loaded.avatar.as_deref(), Some("🦊"));
+        assert!(loaded.profile().is_valid());
+        for avatar in ["", "hi", "😀🦉", "😀\n"] {
+            let profile = Profile {
+                name: "Аня".into(),
+                avatar: Some(avatar.into()),
+            };
+            assert!(!profile.is_valid());
+        }
         assert!(loaded.language == Language::Russian);
     }
 }

@@ -766,7 +766,7 @@ checksum = "87a0cf66fd1eb2fb7b822cb78370d82303750809bc6ba855f3f58e517d3238db"
 
 [[package]]
 name = "bunker-audio"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "cpal",
@@ -776,7 +776,7 @@ dependencies = [
 
 [[package]]
 name = "bunker-client"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "bunker-audio",
@@ -784,6 +784,7 @@ dependencies = [
  "bunker-network",
  "bytes",
  "eframe",
+ "image",
  "tokio",
  "tokio-util",
  "url",
@@ -791,7 +792,7 @@ dependencies = [
 
 [[package]]
 name = "bunker-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "directories",
@@ -804,7 +805,7 @@ dependencies = [
 
 [[package]]
 name = "bunker-network"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -827,7 +828,7 @@ dependencies = [
 
 [[package]]
 name = "bunker-server"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "axum",
