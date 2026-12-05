@@ -1,0 +1,56 @@
+use anyhow::{Context, Result, ensure};
+use eframe::egui;
+
+mod locale;
+mod probe;
+mod ui;
+mod voice;
+
+fn main() -> Result<()> {
+    let mut args = std::env::args_os().skip(1);
+    let first = args.next().unwrap_or_default();
+    if first == "--audio-probe" {
+        return probe::devices();
+    }
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    if first == "--direct-probe" {
+        let endpoint = args
+            .next()
+            .and_then(|value| value.into_string().ok())
+            .context("Missing WSS URL")?;
+        let ca = args.next().context("Missing trusted CA path")?;
+        let device_audio = args.next().is_some_and(|arg| arg == "--device-audio");
+        return runtime.block_on(probe::direct(&endpoint, ca.into(), device_audio));
+    }
+    let invite = first.into_string().unwrap_or_default();
+    ensure!(
+        invite.is_empty() || invite.starts_with("bunker://join/"),
+        "Usage: bunker [bunker://join/…]"
+    );
+    let (path, settings) = probe::settings_path()?;
+    let options = eframe::NativeOptions {
+        renderer: eframe::Renderer::Wgpu,
+        viewport: egui::ViewportBuilder::default()
+            .with_app_id("bunker")
+            .with_inner_size([740.0, 650.0])
+            .with_min_inner_size([450.0, 420.0]),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "Bunker",
+        options,
+        Box::new(move |cc| {
+            Ok(Box::new(ui::Bunker::new(
+                &cc.egui_ctx,
+                path,
+                settings,
+                invite,
+                runtime,
+            )))
+        }),
+    )
+    .map_err(|error| anyhow::anyhow!("{error}"))
+}

@@ -1,0 +1,22 @@
+[package]
+name = "bunker-client"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+default-run = "bunker"
+
+[[bin]]
+name = "bunker"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+bunker-audio.workspace = true
+bunker-core.workspace = true
+bunker-network.workspace = true
+bytes.workspace = true
+eframe.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+url.workspace = true
