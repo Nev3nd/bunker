@@ -24,6 +24,15 @@ pub struct Levels {
     pub backend: &'static str,
 }
 
+#[derive(Clone, Copy)]
+pub struct VideoStats {
+    pub width: u32,
+    pub height: u32,
+    pub fps: f32,
+    pub kbps: f32,
+    last: Option<Instant>,
+}
+
 pub struct MemberVolume {
     pub gain: f32,
     pub muted: bool,
@@ -49,6 +58,7 @@ pub struct Call {
     pub gains: Arc<Mutex<BTreeMap<u64, MemberVolume>>>,
     pub control: bunker_network::Control,
     pub video: Arc<Mutex<BTreeMap<u64, Arc<bunker_media::RgbaFrame>>>>,
+    pub video_stats: Arc<Mutex<BTreeMap<u64, VideoStats>>>,
     cancel: CancellationToken,
 }
 
@@ -79,16 +89,28 @@ impl Call {
             settings,
         };
         let (updates, state) = watch::channel(Status::default());
-        let session = Session::spawn(options, || {});
+        let session = {
+            let _enter = runtime.enter();
+            Session::spawn(options, || {})
+        };
         let control = session.control();
         let video = Arc::new(Mutex::new(BTreeMap::new()));
         let thread_video = video.clone();
+        let video_stats = Arc::new(Mutex::new(BTreeMap::new()));
+        let thread_stats = video_stats.clone();
         let runtime = runtime.handle().clone();
         std::thread::Builder::new()
             .name("bunker-voice".into())
             .spawn(move || {
-                let result =
-                    runtime.block_on(run(session, &updates, &wake, audio, stop, thread_video));
+                let result = runtime.block_on(run(
+                    session,
+                    &updates,
+                    &wake,
+                    audio,
+                    stop,
+                    thread_video,
+                    thread_stats,
+                ));
                 if let Err(error) = result {
                     updates.send_modify(|status| {
                         status.routes.clear();
@@ -104,6 +126,7 @@ impl Call {
             gains,
             control,
             video,
+            video_stats,
             cancel,
         })
     }
@@ -138,6 +161,7 @@ async fn run(
     audio: AudioState,
     stop: CancellationToken,
     video: Arc<Mutex<BTreeMap<u64, Arc<bunker_media::RgbaFrame>>>>,
+    video_stats: Arc<Mutex<BTreeMap<u64, VideoStats>>>,
 ) -> Result<()> {
     let mut devices = Some(audio.open()?);
     if stop.is_cancelled() {
@@ -165,6 +189,7 @@ async fn run(
                 system_sources.retain(|id, _| state.routes.contains_key(id));
                 video_decoders.retain(|id, _| state.routes.contains_key(id));
                 video.lock().unwrap().retain(|id, _| state.routes.contains_key(id));
+                video_stats.lock().unwrap().retain(|id, _| state.routes.contains_key(id));
                 audio.gains.lock().unwrap().retain(|id, _| state.members.iter().any(|member| member.id == *id));
                 let failed = state.error.is_some();
                 updates.send_replace(state);
@@ -247,6 +272,30 @@ async fn run(
                     }
                 };
                 if let Ok(Some(frame)) = decoder.decode(&packet.data) {
+                    let mut stats = video_stats.lock().unwrap();
+                    let entry = stats.entry(packet.peer).or_insert(VideoStats {
+                        width: frame.width,
+                        height: frame.height,
+                        fps: 0.0,
+                        kbps: 0.0,
+                        last: None,
+                    });
+                    entry.width = frame.width;
+                    entry.height = frame.height;
+                    let now = Instant::now();
+                    if let Some(last) = entry.last {
+                        let dt = now.duration_since(last).as_secs_f32().max(0.001);
+                        let instant_fps = 1.0 / dt;
+                        entry.fps = if entry.fps == 0.0 {
+                            instant_fps
+                        } else {
+                            entry.fps * 0.8 + instant_fps * 0.2
+                        };
+                        let instant_kbps = packet.data.len() as f32 * 8.0 / dt / 1000.0;
+                        entry.kbps = entry.kbps * 0.8 + instant_kbps * 0.2;
+                    }
+                    entry.last = Some(now);
+                    drop(stats);
                     video.lock().unwrap().insert(packet.peer, Arc::new(frame));
                     wake();
                 }

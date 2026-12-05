@@ -17,6 +17,14 @@ fn main() -> Result<()> {
     if first == "--audio-probe" {
         return probe::devices();
     }
+    if first == "--encode-probe" {
+        let seconds = args
+            .next()
+            .and_then(|value| value.into_string().ok())
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(5);
+        return probe::encode_load(seconds);
+    }
     if first == "--system-probe" {
         let seconds = args
             .next()

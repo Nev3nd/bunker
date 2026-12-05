@@ -400,6 +400,68 @@ impl Meter {
     }
 }
 
+pub fn encode_load(seconds: u64) -> Result<()> {
+    let (source_w, source_h) = (2560_usize, 1440_usize);
+    let target = (1920_u32, 1080_u32);
+    let mut source = vec![0_u8; source_w * source_h * 4];
+    for y in 0..source_h {
+        for x in 0..source_w {
+            let pixel = &mut source[(y * source_w + x) * 4..];
+            pixel[0] = (y % 256) as u8;
+            pixel[1] = (x % 256) as u8;
+            pixel[2] = 128;
+            pixel[3] = 255;
+        }
+    }
+    let mut encoder = bunker_media::Encoder::new(10_000_000, 60)?;
+    let mut scaler = bunker_media::Scaler::new();
+    let period = Duration::from_secs_f64(1.0 / 60.0);
+    let start = std::time::Instant::now();
+    let mut next = start;
+    let mut frames = 0_u64;
+    let mut bytes = 0_u64;
+    let mut scale_ns = 0_u128;
+    let mut encode_ns = 0_u128;
+    while start.elapsed() < Duration::from_secs(seconds) {
+        let band = (frames as usize * 7) % source_h;
+        for y in band..(band + 64).min(source_h) {
+            for x in 0..source_w {
+                let pixel = &mut source[(y * source_w + x) * 4..];
+                pixel[0] = ((y + frames as usize) % 256) as u8;
+                pixel[1] = ((x + frames as usize) % 256) as u8;
+            }
+        }
+        let t0 = std::time::Instant::now();
+        let scaled = scaler.scale(&source, source_w as u32, source_h as u32, target)?;
+        let t1 = std::time::Instant::now();
+        let unit = encoder.encode(&scaled, target.0, target.1)?;
+        let t2 = std::time::Instant::now();
+        scale_ns += (t1 - t0).as_nanos();
+        encode_ns += (t2 - t1).as_nanos();
+        if let Some(unit) = unit {
+            bytes += unit.len() as u64;
+        }
+        frames += 1;
+        next += period;
+        let now = std::time::Instant::now();
+        if next > now {
+            std::thread::sleep(next - now);
+        } else {
+            next = now;
+        }
+    }
+    let elapsed = start.elapsed().as_secs_f64();
+    let fps = frames as f64 / elapsed;
+    println!(
+        "1080p60 software: frames={frames} fps={fps:.1} scale_ms={:.2} encode_ms={:.2} bitrate_Mbps={:.2}",
+        scale_ns as f64 / frames as f64 / 1e6,
+        encode_ns as f64 / frames as f64 / 1e6,
+        bytes as f64 * 8.0 / elapsed / 1e6
+    );
+    ensure!(fps > 55.0, "Software encode cannot sustain 60 fps");
+    Ok(())
+}
+
 pub fn system_audio(seconds: u64) -> Result<()> {
     let mut system = bunker_capture::start_system_audio()?;
     let deadline = std::time::Instant::now() + Duration::from_secs(seconds);

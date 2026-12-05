@@ -31,6 +31,7 @@ impl Encoder {
             .complexity(Complexity::Low)
             .adaptive_quantization(false)
             .background_detection(false)
+            .num_threads(4)
             .skip_frames(true);
         Ok(Self {
             codec: H264Encoder::with_api_config(openh264::OpenH264API::from_source(), config)?,

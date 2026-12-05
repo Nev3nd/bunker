@@ -1,5 +1,6 @@
 /target/
 /.bunker-dev/
+/.bunker-live/
 *.pem
 .env
 /deploy/config/

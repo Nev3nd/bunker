@@ -773,6 +773,24 @@ impl Bunker {
                     texture.id(),
                     Vec2::new(width, height),
                 )));
+                if let Some(stats) = call.video_stats.lock().unwrap().get(&id) {
+                    let unit = if self.settings.language == Language::Russian {
+                        "Мбит/с"
+                    } else {
+                        "Mbps"
+                    };
+                    ui.label(
+                        RichText::new(format!(
+                            "{}×{} · {:.0} fps · {:.1} {unit}",
+                            stats.width,
+                            stats.height,
+                            stats.fps,
+                            stats.kbps / 1000.0
+                        ))
+                        .color(MUTED)
+                        .small(),
+                    );
+                }
                 if ui.button(self.t(Text::Fullscreen)).clicked() {
                     self.fullscreen = true;
                 }
