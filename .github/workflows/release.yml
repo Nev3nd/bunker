@@ -1,0 +1,72 @@
+name: Release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: ${{ matrix.target }} artifacts
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: linux
+          - os: windows-2022
+            target: windows
+    steps:
+      - uses: actions/checkout@v4
+      - name: Linux system dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake clang libclang-dev pkg-config nasm libasound2-dev libpipewire-0.3-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev
+      - name: Rust toolchain
+        run: rustup toolchain install 1.100.1 --profile minimal
+      - name: Build client and server
+        if: runner.os == 'Linux'
+        run: cargo build --locked --release -p bunker-client -p bunker-server
+      - name: Build client
+        if: runner.os == 'Windows'
+        run: cargo build --locked --release -p bunker-client
+      - name: Package Linux archive
+        if: runner.os == 'Linux'
+        run: |
+          tar -czf "bunker-${GITHUB_REF_NAME}-linux-x86_64.tar.gz" \
+            -C target/release bunker bunker-server \
+            -C "${GITHUB_WORKSPACE}" README.md docs/SELF_HOSTING.md docs/DEVELOPMENT.md
+      - name: Install NSIS
+        if: runner.os == 'Windows'
+        run: choco install nsis -y --no-progress
+      - name: Package Windows zip and installer
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $version = "${env:GITHUB_REF_NAME}".TrimStart('v')
+          Compress-Archive -Path target/release/bunker.exe -DestinationPath "bunker-${env:GITHUB_REF_NAME}-windows-x86_64.zip"
+          & "C:\Program Files (x86)\NSIS\makensis.exe" /DVERSION=$version /DSRCDIR=target\release /DOUTFILE="bunker-${env:GITHUB_REF_NAME}-windows-x86_64-setup.exe" deploy\installer.nsi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: bunker-*
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" dist/* \
+            --title "Bunker ${GITHUB_REF_NAME}" \
+            --notes "Артефакты: Linux tar.gz (клиент и сервер), Windows portable ZIP и установщик. Состав стадии — в CHANGELOG.md, системные зависимости — в docs/DEVELOPMENT.md и docs/SELF_HOSTING.md."
