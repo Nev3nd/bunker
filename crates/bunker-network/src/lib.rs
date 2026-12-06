@@ -83,6 +83,7 @@ pub struct Status {
     pub own_id: Option<u64>,
     pub routes: BTreeMap<u64, Route>,
     pub failed: BTreeSet<u64>,
+    pub peer_errors: BTreeMap<u64, String>,
     pub stats: BTreeMap<u64, PeerStats>,
     /// Peers that announced an active screen share.
     pub sharing: BTreeSet<u64>,
@@ -179,6 +180,7 @@ impl Session {
             session.update(|status| {
                 status.routes.clear();
                 status.stats.clear();
+                status.peer_errors.clear();
                 status.sharing.clear();
                 status.watchers.clear();
                 status.error = result.err().map(|error| format!("{error:#}"));
@@ -301,13 +303,13 @@ impl<W: Fn()> Runner<W> {
                     }
                     Event::Route(peer, route) if self.peers.contains_key(&peer) => self.update(|status| {
                         if let Some(route) = route { status.routes.insert(peer, route); }
-                        else { status.routes.remove(&peer); status.stats.remove(&peer); }
+                        else { status.routes.remove(&peer); }
                     }),
                     Event::Stats(peer, stats) if self.peers.contains_key(&peer) => self.update(|status| { status.stats.insert(peer, stats); }),
-                    Event::Failed(peer) if self.peers.contains_key(&peer) => self.update(|status| {
+                    Event::Failed(peer, reason) if self.peers.contains_key(&peer) => self.update(|status| {
                         status.routes.remove(&peer);
-                        status.stats.remove(&peer);
                         status.failed.insert(peer);
+                        status.peer_errors.insert(peer, reason);
                     }),
                     _ => {}
                 },
@@ -372,6 +374,7 @@ impl<W: Fn()> Runner<W> {
             status.routes.retain(|id, _| ids.contains(id));
             status.stats.retain(|id, _| ids.contains(id));
             status.failed.retain(|id| ids.contains(id));
+            status.peer_errors.retain(|id, _| ids.contains(id));
             status.sharing.retain(|id| ids.contains(id));
             status.watchers.retain(|id| ids.contains(id));
         });

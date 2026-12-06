@@ -653,6 +653,9 @@ impl Bunker {
                         "ms"
                     };
                     ui.label(RichText::new(&member.profile.name).strong());
+                    if let Some(reason) = state.peer_errors.get(&member.id) {
+                        ui.colored_label(WARNING, reason);
+                    }
                     if state.routes.contains_key(&member.id) {
                         ui.label(format!(
                             "RTT {}  ·  {} {}  ·  {} {}  ·  Opus",

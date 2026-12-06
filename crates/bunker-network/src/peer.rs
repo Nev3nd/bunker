@@ -351,9 +351,9 @@ impl Peer {
             self.connection.create_answer(None).await?
         };
         self.connection.set_local_description(sdp).await?;
-        timeout(Duration::from_secs(8), self.gathered.wait_for(|done| *done))
-            .await
-            .context("ICE gathering timed out")??;
+        // A blocked STUN must not kill the call: proceed with the candidates
+        // gathered so far and let diagnostics show the degraded ICE state.
+        let _ = timeout(Duration::from_secs(8), self.gathered.wait_for(|done| *done)).await;
         let sdp = self
             .connection
             .local_description()

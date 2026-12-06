@@ -22,8 +22,8 @@ pub struct Transport {
 pub enum Event {
     Signal(u64, Description),
     Route(u64, Option<Route>),
-    Failed(u64),
     Stats(u64, PeerStats),
+    Failed(u64, String),
 }
 
 pub struct Link {
@@ -62,17 +62,23 @@ impl Link {
                 peer = init => peer,
             } {
                 Ok(peer) => peer,
-                Err(_) => {
-                    let _ = transport.events.send(Event::Failed(id)).await;
+                Err(error) => {
+                    let _ = transport
+                        .events
+                        .send(Event::Failed(id, format!("{error:#}")))
+                        .await;
                     return;
                 }
             };
-            let failed = tokio::select! {
-                _ = cancel.cancelled() => false,
-                result = run(&mut peer, offerer, &transport.events, &mut descriptions, &mut frames, &mut video_frames, &mut system_frames) => result.is_err(),
+            let outcome = tokio::select! {
+                _ = cancel.cancelled() => Ok(()),
+                result = run(&mut peer, offerer, &transport.events, &mut descriptions, &mut frames, &mut video_frames, &mut system_frames) => result,
             };
-            if failed {
-                let _ = transport.events.send(Event::Failed(id)).await;
+            if let Err(error) = outcome {
+                let _ = transport
+                    .events
+                    .send(Event::Failed(id, format!("{error:#}")))
+                    .await;
             }
             let _ = timeout(Duration::from_secs(1), peer.connection.close()).await;
         });
