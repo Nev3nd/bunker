@@ -17,6 +17,33 @@ macro_rules! catalog {
 }
 
 catalog! {
+    Chat: "chat", "чат";
+    ChatTitle: "Room chat", "Чат комнаты";
+    VoiceChannel: "Voice and screen", "Голос и экран";
+    Reconnect: "Reconnect", "Переподключиться";
+    Reconnecting: "Reconnecting to the room…", "Переподключаемся к комнате…";
+    CallMic: "Mic", "Микрофон";
+    CallPlayback: "Playback", "Звук звонка";
+    CallShare: "Screen", "Экран";
+    CallShareSound: "Share sound", "Звук показа";
+    ChoosePlayback: "Select a separate call output in Settings.", "Выберите отдельный выход звонка в настройках.";
+    Channels: "Channels", "Каналы";
+    ChatEmpty: "Start the conversation with a message or an image.", "Напишите первое сообщение или добавьте изображение.";
+    ChatHistory: "Temporary room history", "Временная история комнаты";
+    ChatWrite: "Message the room", "Сообщение в комнату";
+    ChatAttach: "Attach a PNG or JPEG", "Прикрепить PNG или JPEG";
+    ChatSend: "Send", "Отправить";
+    ChatSending: "Sending…", "Отправка…";
+    ChatRemove: "Remove attachment", "Убрать вложение";
+    ChatPreparing: "Preparing image…", "Подготовка изображения…";
+    ChatImage: "Image", "Изображение";
+    ChatImageError: "Could not open this PNG or JPEG.", "Не удалось открыть этот PNG или JPEG.";
+    ChatImageLarge: "Image exceeds the file or size limit.", "Изображение превышает допустимый размер.";
+    ChatUnavailable: "Room chat requires a Bunker 0.4.0 signaling server.", "Для чата нужен сервер сигнализации Bunker 0.4.0.";
+    ChatRate: "Too many messages. Try again in a moment.", "Слишком много сообщений. Повторите через секунду.";
+    ChatInvalid: "Check the message text and attachment.", "Проверьте текст сообщения и вложение.";
+    ChatRetry: "Message could not be sent. Try again.", "Не удалось отправить сообщение. Попробуйте ещё раз.";
+    ChatOffline: "Chat is offline. Your draft is still here.", "Чат недоступен. Черновик сохранён в этом окне.";
     Settings: "Settings", "Настройки";
     Back: "Back", "Назад";
     Home: "Voice rooms", "Голосовые комнаты";

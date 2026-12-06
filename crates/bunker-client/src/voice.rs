@@ -1,5 +1,6 @@
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
+    future::pending,
     sync::{Arc, Mutex, atomic::Ordering::Relaxed},
     time::{Duration, Instant},
 };
@@ -21,6 +22,7 @@ use tokio_util::sync::CancellationToken;
 #[derive(Default, PartialEq, Clone)]
 pub struct Levels {
     pub input_percent: u8,
+    pub own_speaking: bool,
     pub speaking: BTreeSet<u64>,
     pub backend: &'static str,
     pub input_error: Option<String>,
@@ -64,6 +66,22 @@ pub struct Call {
     pub video_stats: Arc<Mutex<BTreeMap<u64, VideoStats>>>,
     pub audio_settings: watch::Sender<AudioSettings>,
     cancel: CancellationToken,
+    closed: watch::Receiver<bool>,
+}
+
+#[derive(Clone, Copy)]
+pub struct LocalAudio {
+    pub muted: bool,
+    pub deafened: bool,
+}
+
+impl Default for LocalAudio {
+    fn default() -> Self {
+        Self {
+            muted: true,
+            deafened: false,
+        }
+    }
 }
 
 struct AudioState {
@@ -78,12 +96,14 @@ impl Call {
         runtime: &tokio::runtime::Runtime,
         options: Options,
         settings: AudioSettings,
+        local: LocalAudio,
         wake: impl Fn() + Send + Sync + 'static,
     ) -> Result<Self> {
         let cancel = CancellationToken::new();
         let stop = cancel.clone();
         let controls = Arc::new(Controls::default());
-        controls.muted.store(true, Relaxed);
+        controls.muted.store(local.muted, Relaxed);
+        controls.deafened.store(local.deafened, Relaxed);
         let gains = Arc::new(Mutex::new(BTreeMap::new()));
         let (level_tx, levels) = watch::channel(Levels::default());
         let (audio_settings, audio_config) = watch::channel(settings);
@@ -94,9 +114,12 @@ impl Call {
             settings: audio_config,
         };
         let (updates, state) = watch::channel(Status::default());
+        let (finished, closed) = watch::channel(false);
+        let wake = Arc::new(wake);
+        let network_wake = wake.clone();
         let mut session = {
             let _enter = runtime.enter();
-            Session::spawn(options, || {})
+            Session::spawn(options, move || network_wake())
         };
         let control = session.control();
         let video_packets = std::mem::replace(&mut session.video_received, mpsc::channel(1).1);
@@ -113,7 +136,7 @@ impl Call {
                     let close = stop.clone().drop_guard();
                     let video_stop = stop.clone();
                     let video_runtime = runtime.clone();
-                    let video_wake = &wake;
+                    let video_wake = &*wake;
                     scope.spawn(move || {
                         video_runtime.block_on(receive_video(
                             video_packets,
@@ -124,8 +147,9 @@ impl Call {
                             video_wake,
                         ));
                     });
-                    let result = runtime.block_on(run(session, &updates, &wake, audio, stop));
+                    let result = runtime.block_on(run(&mut session, &updates, &*wake, audio, stop));
                     drop(close);
+                    runtime.block_on(session.shutdown());
                     result
                 });
                 if let Err(error) = result {
@@ -133,8 +157,9 @@ impl Call {
                         status.routes.clear();
                         status.error = Some(format!("{error:#}"));
                     });
-                    wake();
                 }
+                finished.send_replace(true);
+                wake();
             })?;
         Ok(Self {
             state,
@@ -146,7 +171,23 @@ impl Call {
             video_stats,
             audio_settings,
             cancel,
+            closed,
         })
+    }
+
+    pub fn close(&self) {
+        self.cancel.cancel();
+    }
+
+    pub fn is_closed(&self) -> bool {
+        *self.closed.borrow() || self.closed.has_changed().is_err()
+    }
+
+    pub fn local_audio(&self) -> LocalAudio {
+        LocalAudio {
+            muted: self.controls.muted.load(Relaxed),
+            deafened: self.controls.deafened.load(Relaxed),
+        }
     }
 }
 
@@ -196,11 +237,33 @@ impl<T> DeviceRecovery<T> {
 struct Source {
     decoder: Decoder,
     frames: VecDeque<PcmFrame>,
+    buffered: bool,
     last_spoken: Option<Instant>,
 }
 
+impl Source {
+    fn new() -> Result<Self> {
+        Ok(Self {
+            decoder: Decoder::new()?,
+            frames: VecDeque::with_capacity(4),
+            buffered: false,
+            last_spoken: None,
+        })
+    }
+
+    fn next_frame(&mut self) -> Option<PcmFrame> {
+        // Keep one spare 20 ms frame when starting or recovering from starvation.
+        self.buffered = self.frames.len() >= 2 || self.buffered && !self.frames.is_empty();
+        if self.buffered {
+            self.frames.pop_front()
+        } else {
+            None
+        }
+    }
+}
+
 async fn run(
-    mut session: Session,
+    session: &mut Session,
     updates: &watch::Sender<Status>,
     wake: &impl Fn(),
     mut audio: AudioState,
@@ -219,6 +282,7 @@ async fn run(
     let mut meter = interval(Duration::from_millis(100));
     meter.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut microphone = 0.0_f32;
+    let mut last_spoken = None;
     loop {
         tokio::select! {
             _ = stop.cancelled() => return Ok(()),
@@ -265,6 +329,9 @@ async fn run(
                 } else if settings.mode == VoiceMode::Activity {
                     pcm = gate.apply(pcm, level);
                 }
+                if rms(&pcm) >= 0.012 {
+                    last_spoken = Some(Instant::now());
+                }
                 if !session.status.borrow().routes.is_empty()
                     && let Ok(permit) = session.transmit.try_reserve()
                 {
@@ -274,13 +341,13 @@ async fn run(
                 let mut mixed = [0.0_f32; FRAME];
                 let gains = audio.gains.lock().unwrap();
                 for (&id, source) in &mut sources {
-                    if let Some(frame) = source.frames.pop_front() {
+                    if let Some(frame) = source.next_frame() {
                         let gain = gains.get(&id).map_or(1.0, |volume| if volume.muted { 0.0 } else { volume.gain }) * settings.output_gain;
                         for (out, sample) in mixed.iter_mut().zip(frame) { *out += sample * gain; }
                     }
                 }
                 for (&id, source) in &mut system_sources {
-                    if let Some(frame) = source.frames.pop_front() {
+                    if let Some(frame) = source.next_frame() {
                         let gain = gains.get(&id).map_or(1.0, |volume| {
                             if volume.system_muted { 0.0 } else { volume.system_gain }
                         }) * settings.output_gain;
@@ -295,7 +362,7 @@ async fn run(
             Some(packet) = session.system_received.recv() => {
                 if !session.status.borrow().routes.contains_key(&packet.peer) { continue }
                 if let std::collections::btree_map::Entry::Vacant(slot) = system_sources.entry(packet.peer) {
-                    slot.insert(Source { decoder: Decoder::new()?, frames: VecDeque::with_capacity(4), last_spoken: None });
+                    slot.insert(Source::new()?);
                 }
                 let source = system_sources.get_mut(&packet.peer).unwrap();
                 let _ = source.decoder.receive(packet.sequence, &packet.data, |pcm| {
@@ -308,7 +375,7 @@ async fn run(
             Some(packet) = session.received.recv() => {
                 if !session.status.borrow().routes.contains_key(&packet.peer) { continue }
                 if let std::collections::btree_map::Entry::Vacant(slot) = sources.entry(packet.peer) {
-                    slot.insert(Source { decoder: Decoder::new()?, frames: VecDeque::with_capacity(4), last_spoken: None });
+                    slot.insert(Source::new()?);
                 }
                 let source = sources.get_mut(&packet.peer).unwrap();
                 let _ = source.decoder.receive(packet.sequence, &packet.data, |pcm| {
@@ -329,6 +396,7 @@ async fn run(
                 }).collect();
                 let new = Levels {
                     input_percent,
+                    own_speaking: last_spoken.is_some_and(|time| time.elapsed() < Duration::from_millis(300)),
                     speaking,
                     backend: input.stream.as_ref().map(|device| device.backend)
                         .or_else(|| output.stream.as_ref().map(|device| device.backend)).unwrap_or(""),
@@ -344,6 +412,48 @@ async fn run(
     }
 }
 
+#[derive(Default)]
+struct VideoPlayout {
+    anchor: Option<(u32, Instant)>,
+    frames: VecDeque<(Instant, Arc<bunker_media::RgbaFrame>)>,
+}
+
+impl VideoPlayout {
+    fn push(&mut self, timestamp: u32, now: Instant, frame: bunker_media::RgbaFrame) {
+        let when = if let Some((base_ts, base_at)) = self.anchor {
+            let ticks = timestamp.wrapping_sub(base_ts);
+            let target = base_at + Duration::from_micros(u64::from(ticks) * 1000 / 90);
+            if target < now {
+                self.anchor = Some((timestamp, now));
+                now
+            } else if target > now + Duration::from_millis(100) {
+                self.frames.clear();
+                let at = now + Duration::from_millis(40);
+                self.anchor = Some((timestamp, at));
+                at
+            } else {
+                target
+            }
+        } else {
+            let at = now + Duration::from_millis(40);
+            self.anchor = Some((timestamp, at));
+            at
+        };
+        if self.frames.len() == 4 {
+            self.frames.pop_front();
+        }
+        self.frames.push_back((when, Arc::new(frame)));
+    }
+
+    fn take_ready(&mut self, now: Instant) -> Option<Arc<bunker_media::RgbaFrame>> {
+        let mut latest = None;
+        while self.frames.front().is_some_and(|(at, _)| *at <= now) {
+            latest = self.frames.pop_front().map(|(_, frame)| frame);
+        }
+        latest
+    }
+}
+
 async fn receive_video(
     mut packets: mpsc::Receiver<bunker_network::VideoPacket>,
     mut state: watch::Receiver<Status>,
@@ -353,14 +463,39 @@ async fn receive_video(
     wake: &impl Fn(),
 ) {
     let mut video_decoders = BTreeMap::<u64, bunker_media::Decoder>::new();
+    let mut playout = BTreeMap::<u64, VideoPlayout>::new();
     loop {
+        let present_at = playout
+            .values()
+            .filter_map(|queue| queue.frames.front().map(|(at, _)| *at))
+            .min();
         tokio::select! {
             _ = stop.cancelled() => return,
+            _ = async {
+                if let Some(at) = present_at {
+                    tokio::time::sleep_until(at.into()).await;
+                } else {
+                    pending::<()>().await;
+                }
+            } => {
+                let now = Instant::now();
+                let mut displayed = video.lock().unwrap();
+                let mut changed = false;
+                for (&id, queue) in &mut playout {
+                    if let Some(frame) = queue.take_ready(now) {
+                        displayed.insert(id, frame);
+                        changed = true;
+                    }
+                }
+                drop(displayed);
+                if changed { wake(); }
+            }
             changed = state.changed() => {
                 if changed.is_err() { return; }
                 let status = state.borrow_and_update();
                 let active = |id: &u64| status.routes.contains_key(id) && status.sharing.contains(id);
                 video_decoders.retain(|id, _| active(id));
+                playout.retain(|id, _| active(id));
                 video.lock().unwrap().retain(|id, _| active(id));
                 video_stats.lock().unwrap().retain(|id, _| active(id));
             }
@@ -401,8 +536,7 @@ async fn receive_video(
                     }
                     entry.last = Some(now);
                     drop(stats);
-                    video.lock().unwrap().insert(packet.peer, Arc::new(frame));
-                    wake();
+                    playout.entry(packet.peer).or_default().push(packet.timestamp, now, frame);
                 }
             }
         }

@@ -6,7 +6,8 @@ use bunker_audio::{
     next_frame,
 };
 use bunker_core::{
-    AVATARS, ClientMessage, Invitation, Profile, ROOM_CAPACITY, Settings, server_url,
+    AVATARS, ChatContent, ChatReject, ClientMessage, Invitation, Profile, ROOM_CAPACITY, Settings,
+    server_url,
 };
 use bunker_network::{Options, Route, Session};
 use bytes::Bytes;
@@ -182,6 +183,9 @@ pub async fn direct(endpoint: &str, ca: PathBuf, device_audio: bool) -> Result<(
             capture.backend
         );
     }
+    if !device_audio {
+        verify_chat(&mut a, &mut b).await?;
+    }
 
     drop(b);
     let roster = timeout(
@@ -228,6 +232,14 @@ pub async fn direct(endpoint: &str, ca: PathBuf, device_audio: bool) -> Result<(
     }
     for session in &mut mesh {
         wait_for_media(session, ROOM_CAPACITY - 1, Route::Direct).await?;
+        timeout(
+            Duration::from_secs(8),
+            session.chat.wait_for(|chat| {
+                let messages = chat.history.messages();
+                messages.len() == 2 && messages[1].content.image.is_some()
+            }),
+        )
+        .await??;
     }
     let mut overflow = Session::spawn(join(profile(ROOM_CAPACITY))?, || {});
     let rejected = timeout(
@@ -241,7 +253,132 @@ pub async fn direct(endpoint: &str, ca: PathBuf, device_audio: bool) -> Result<(
     );
     drop(rejected);
     drop(overflow);
+    println!("Late joiners received both messages in the temporary room history");
+
+    let host = mesh[0].status.borrow().own_id.context("Missing host ID")?;
+    mesh[0].control().share(true);
+    let mut leaving = mesh.pop().context("Missing participant to reconnect")?;
+    let old_id = leaving
+        .status
+        .borrow()
+        .own_id
+        .context("Missing participant ID")?;
+    timeout(
+        Duration::from_secs(8),
+        leaving
+            .status
+            .wait_for(|status| status.sharing.contains(&host)),
+    )
+    .await??;
+    leaving.shutdown().await;
+    let mut returned = Session::spawn(join(profile(ROOM_CAPACITY - 1))?, || {});
+    wait_for_media(&mut returned, ROOM_CAPACITY - 1, Route::Direct).await?;
+    timeout(
+        Duration::from_secs(8),
+        returned
+            .status
+            .wait_for(|status| status.sharing.contains(&host)),
+    )
+    .await??;
+    timeout(
+        Duration::from_secs(8),
+        returned
+            .chat
+            .wait_for(|chat| chat.history.messages().len() == 2),
+    )
+    .await??;
+    let replacement_id = returned
+        .status
+        .borrow()
+        .own_id
+        .context("Missing reconnected participant ID")?;
+    ensure!(
+        replacement_id != old_id,
+        "Reconnection reused the old connection"
+    );
+    for session in &mut mesh {
+        timeout(
+            Duration::from_secs(8),
+            session.status.wait_for(|status| {
+                status.routes.len() == ROOM_CAPACITY - 1
+                    && status.routes.contains_key(&replacement_id)
+            }),
+        )
+        .await??;
+    }
+    mesh[0].control().share(false);
+    mesh.push(returned);
+    println!("Rejoined a full room with chat history and the current screen share announcement");
     verify_mesh(mesh).await
+}
+
+async fn verify_chat(a: &mut Session, b: &mut Session) -> Result<()> {
+    let chat = |session: &Session| session.chat.borrow().available;
+    ensure!(chat(a) && chat(b), "Room chat negotiation failed");
+    ensure!(
+        a.control().post_chat(1, ChatContent::default()),
+        "Could not queue invalid-post probe"
+    );
+    timeout(
+        Duration::from_secs(8),
+        a.chat
+            .wait_for(|state| state.receipt == Some((1, Err(ChatReject::Invalid)))),
+    )
+    .await??;
+    let text = "Проверка комнатного чата";
+    ensure!(
+        a.control().post_chat(
+            2,
+            ChatContent {
+                text: text.into(),
+                image: None
+            }
+        ),
+        "Could not queue text probe"
+    );
+    {
+        let state = timeout(
+            Duration::from_secs(8),
+            b.chat.wait_for(|state| state.history.messages().len() == 1),
+        )
+        .await??;
+        let message = &state.history.messages()[0];
+        ensure!(
+            message.author == profile(0) && message.sent_at > 0 && message.content.text == text,
+            "Unexpected received text or metadata"
+        );
+    }
+    let image = crate::chat::prepare_bytes(include_bytes!("../../../assets/bunker-emoji.png"))
+        .map_err(|_| anyhow::anyhow!("Could not prepare the test PNG attachment"))?;
+    let jpeg = image.jpeg.clone();
+    ensure!(
+        b.control().post_chat(
+            3,
+            ChatContent {
+                text: String::new(),
+                image: Some(image)
+            }
+        ),
+        "Could not queue image probe"
+    );
+    let state = timeout(
+        Duration::from_secs(8),
+        a.chat.wait_for(|state| state.history.messages().len() == 2),
+    )
+    .await??;
+    let message = &state.history.messages()[1];
+    ensure!(
+        message.id > state.history.messages()[0].id
+            && message.author == profile(1)
+            && message
+                .content
+                .image
+                .as_ref()
+                .is_some_and(|image| image.jpeg == jpeg),
+        "Unexpected received image or metadata"
+    );
+    println!("WSS chat delivered Russian text, server timestamps, authors and the same JPEG bytes");
+    Ok(())
 }
 
 fn profile(index: usize) -> Profile {
@@ -496,7 +633,7 @@ pub fn encode_load(seconds: u64) -> Result<()> {
         let t0 = std::time::Instant::now();
         let scaled = scaler.scale(&source, source_w as u32, source_h as u32, target)?;
         let t1 = std::time::Instant::now();
-        let unit = encoder.encode(&scaled, target.0, target.1)?;
+        let unit = encoder.encode(scaled, target.0, target.1)?;
         let t2 = std::time::Instant::now();
         scale_ns += (t1 - t0).as_nanos();
         encode_ns += (t2 - t1).as_nanos();

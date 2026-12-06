@@ -1,13 +1,20 @@
 use std::{
     collections::BTreeMap,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    },
     time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, ensure};
 use bunker_core::Description;
 use bytes::{Bytes, BytesMut};
-use rtc::rtp::{Packet as RtpPacket, codec::h264::H264Packet, packetizer::Depacketizer};
+use rtc::rtp::{
+    Header, Packet as RtpPacket,
+    codec::h264::{H264Packet, H264Payloader},
+    packetizer::{Depacketizer, Payloader},
+};
 use rtc::rtp_transceiver::rtp_sender::{
     RTCRtpCodec, RTCRtpCodecParameters, RTCRtpCodingParameters, RTCRtpEncodingParameters,
     RtpCodecKind,
@@ -18,7 +25,9 @@ use tokio::{
 };
 use webrtc::{
     media_stream::{
-        track_local::static_sample::TrackLocalStaticSample,
+        track_local::{
+            TrackLocal, static_rtp::TrackLocalStaticRTP, static_sample::TrackLocalStaticSample,
+        },
         track_remote::{TrackRemote, TrackRemoteEvent},
     },
     peer_connection::{
@@ -30,12 +39,13 @@ use webrtc::{
     rtp_transceiver::RtpSender,
 };
 
-use crate::{Packet, PeerStats, Route, VideoPacket, mesh::Transport};
+use crate::{Packet, PeerStats, Route, VideoFrame, VideoPacket, mesh::Transport};
 
 const OPUS: &str = "audio/opus";
 const H264: &str = "video/H264";
 const FRAME_TIME: Duration = Duration::from_millis(20);
 const MAX_ACCESS_UNIT: usize = 2 * 1024 * 1024;
+const VIDEO_PRIMER: &[u8] = &[0x0c, 0xff, 0x80];
 const VIDEO_REORDER_WAIT: Duration = Duration::from_millis(250);
 const VIDEO_REORDER_LIMIT: usize = 512;
 
@@ -50,13 +60,112 @@ pub struct Peer {
     ssrc: u32,
     payload_type: Option<u8>,
     video_sender: Arc<dyn RtpSender>,
-    video_track: Arc<TrackLocalStaticSample>,
-    video_ssrc: u32,
-    video_payload_type: Option<u8>,
+    video_payload_type: watch::Sender<Option<u8>>,
     system_sender: Arc<dyn RtpSender>,
     system_track: Arc<TrackLocalStaticSample>,
     system_ssrc: u32,
     system_payload_type: Option<u8>,
+}
+
+pub struct VideoWriter {
+    track: Arc<TrackLocalStaticRTP>,
+    ssrc: u32,
+    payload_type: watch::Receiver<Option<u8>>,
+}
+
+impl VideoWriter {
+    pub async fn run(self, mut frames: mpsc::Receiver<VideoFrame>, dropped: &AtomicBool) {
+        let epoch = Instant::now();
+        let start_timestamp = getrandom::u32().unwrap_or(0);
+        let mut sequence = getrandom::u32().unwrap_or(0) as u16;
+        let mut payloader = H264Payloader::default();
+        let mut needs_keyframe = true;
+        let mut started_track = false;
+        while let Some(frame) = frames.recv().await {
+            let Some(payload_type) = *self.payload_type.borrow() else {
+                needs_keyframe = true;
+                started_track = false;
+                dropped.store(true, Relaxed);
+                continue;
+            };
+            if needs_keyframe && !frame.keyframe {
+                continue;
+            }
+            if frame.timestamp.elapsed() > Duration::from_millis(100) {
+                needs_keyframe = true;
+                dropped.store(true, Relaxed);
+                continue;
+            }
+            let Ok(payloads) = payloader.payload(1140, &frame.data) else {
+                continue;
+            };
+            let timestamp = start_timestamp.wrapping_add(
+                (frame.timestamp.saturating_duration_since(epoch).as_micros() * 90 / 1000) as u32,
+            );
+            let count = payloads.len();
+            // Spread bursts across the first part of the frame interval so the
+            // driver can service Opus between batches, even during an IDR.
+            let groups = count.saturating_sub(1) / 4;
+            let sent = timeout(Duration::from_millis(85), async {
+                if !started_track {
+                    // Give the remote track time to open before its first SPS/PPS.
+                    self.write_packet(
+                        sequence,
+                        timestamp.wrapping_sub(1),
+                        payload_type,
+                        true,
+                        Bytes::from_static(VIDEO_PRIMER),
+                    )
+                    .await?;
+                    sequence = sequence.wrapping_add(1);
+                    started_track = true;
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                }
+                let started = tokio::time::Instant::now();
+                for (i, payload) in payloads.into_iter().enumerate() {
+                    if i != 0 && i.is_multiple_of(4) {
+                        let spread = Duration::from_millis(groups.min(14) as u64);
+                        tokio::time::sleep_until(started + spread * (i / 4) as u32 / groups as u32)
+                            .await;
+                    }
+                    self.write_packet(sequence, timestamp, payload_type, i + 1 == count, payload)
+                        .await?;
+                    sequence = sequence.wrapping_add(1);
+                }
+                Ok::<_, anyhow::Error>(())
+            })
+            .await;
+            needs_keyframe = !matches!(sent, Ok(Ok(())));
+            if needs_keyframe {
+                dropped.store(true, Relaxed);
+            }
+        }
+    }
+
+    async fn write_packet(
+        &self,
+        sequence_number: u16,
+        timestamp: u32,
+        payload_type: u8,
+        marker: bool,
+        payload: Bytes,
+    ) -> Result<()> {
+        self.track
+            .write_rtp(RtpPacket {
+                header: Header {
+                    version: 2,
+                    marker,
+                    payload_type,
+                    sequence_number,
+                    timestamp,
+                    ssrc: self.ssrc,
+                    ..Default::default()
+                },
+                payload,
+            })
+            .await?;
+        Ok(())
+    }
 }
 
 struct Events {
@@ -129,7 +238,7 @@ struct VideoReorder {
 }
 
 impl VideoReorder {
-    fn push(&mut self, packet: RtpPacket, emit: impl FnMut(Bytes)) {
+    fn push(&mut self, packet: RtpPacket, emit: impl FnMut(u32, Bytes)) {
         let seq = packet.header.sequence_number;
         if self
             .unit
@@ -142,7 +251,7 @@ impl VideoReorder {
         self.drain(emit);
     }
 
-    fn drain(&mut self, mut emit: impl FnMut(Bytes)) {
+    fn drain(&mut self, mut emit: impl FnMut(u32, Bytes)) {
         while !self.packets.is_empty() {
             let expected = self
                 .unit
@@ -163,8 +272,13 @@ impl VideoReorder {
                     .min_by_key(|seq| seq.wrapping_sub(expected))
                     .unwrap()
             };
-            if let Some(data) = self.unit.push(self.packets.remove(&seq).unwrap()) {
-                emit(data);
+            let packet = self.packets.remove(&seq).unwrap();
+            let timestamp = packet.header.timestamp;
+            let primer = packet.payload.as_ref() == VIDEO_PRIMER;
+            if let Some(data) = self.unit.push(packet)
+                && !primer
+            {
+                emit(timestamp, data);
             }
         }
         self.deadline = None;
@@ -226,8 +340,12 @@ impl PeerConnectionEventHandler for Events {
                 let output = self.video.clone();
                 tokio::spawn(async move {
                     let mut reorder = VideoReorder::default();
-                    let emit = |data| {
-                        let _ = output.try_send(VideoPacket { peer, data });
+                    let emit = |timestamp, data| {
+                        let _ = output.try_send(VideoPacket {
+                            peer,
+                            timestamp,
+                            data,
+                        });
                     };
                     loop {
                         tokio::select! {
@@ -252,7 +370,7 @@ impl PeerConnectionEventHandler for Events {
 }
 
 impl Peer {
-    pub async fn new(id: u64, transport: &Transport) -> Result<Self> {
+    pub async fn new(id: u64, transport: &Transport) -> Result<(Self, VideoWriter)> {
         let loopback = transport.loopback;
         let (gather_tx, gathered) = watch::channel(false);
         let (state_tx, states) = watch::channel(RTCPeerConnectionState::New);
@@ -358,8 +476,7 @@ impl Peer {
             ),
         )?);
         let video_ssrc = getrandom::u32().map_err(|error| anyhow::anyhow!("{error}"))?;
-        let video_track = Arc::new(TrackLocalStaticSample::new(
-            Instant::now(),
+        let video_track = Arc::new(TrackLocalStaticRTP::new(
             rtc::media_stream::MediaStreamTrack::new(
                 "bunker".into(),
                 "screen".into(),
@@ -374,7 +491,7 @@ impl Peer {
                     ..Default::default()
                 }],
             ),
-        )?);
+        ));
         let registry = configure_nack(configure_rtcp_reports(Registry::new()), &mut media);
         let connection = PeerConnectionBuilder::new()
             .with_media_engine(media)
@@ -417,25 +534,32 @@ impl Peer {
                 return Err(error.into());
             }
         };
-        Ok(Self {
-            id,
-            states,
-            route: None,
-            connection: Box::new(connection),
-            gathered,
-            sender,
-            track,
-            ssrc,
-            payload_type: None,
-            video_sender,
-            video_track,
-            video_ssrc,
-            video_payload_type: None,
-            system_sender,
-            system_track,
-            system_ssrc,
-            system_payload_type: None,
-        })
+        let (video_payload_type, negotiated) = watch::channel(None);
+        let writer = VideoWriter {
+            track: video_track,
+            ssrc: video_ssrc,
+            payload_type: negotiated,
+        };
+        Ok((
+            Self {
+                id,
+                states,
+                route: None,
+                connection: Box::new(connection),
+                gathered,
+                sender,
+                track,
+                ssrc,
+                payload_type: None,
+                video_sender,
+                video_payload_type,
+                system_sender,
+                system_track,
+                system_ssrc,
+                system_payload_type: None,
+            },
+            writer,
+        ))
     }
 
     pub async fn local(&mut self, offer: bool) -> Result<Description> {
@@ -485,7 +609,7 @@ impl Peer {
                 .context("Peer did not negotiate Opus")?
                 .payload_type,
         );
-        self.video_payload_type = Some(
+        self.video_payload_type.send_replace(Some(
             self.video_sender
                 .get_parameters()
                 .await?
@@ -495,7 +619,7 @@ impl Peer {
                 .find(|codec| codec.rtp_codec.mime_type.eq_ignore_ascii_case(H264))
                 .context("Peer did not negotiate H264")?
                 .payload_type,
-        );
+        ));
         self.system_payload_type = Some(
             self.system_sender
                 .get_parameters()
@@ -531,6 +655,10 @@ impl Peer {
             _ => Route::Unknown,
         });
         Ok(())
+    }
+
+    pub fn video_disconnected(&self) {
+        self.video_payload_type.send_replace(None);
     }
 
     pub async fn stats(&self) -> PeerStats {
@@ -637,42 +765,33 @@ impl Peer {
         }
         Ok(())
     }
-
-    pub async fn send_video(&self, data: Bytes) -> Result<()> {
-        if let Some(payload_type) = self.video_payload_type {
-            let sample = rtc::media::Sample {
-                data,
-                duration: FRAME_TIME,
-                ..rtc::media::Sample::new(Instant::now())
-            };
-            self.video_track
-                .write_sample(self.video_ssrc, payload_type, &sample, &[])
-                .await?;
-        }
-        Ok(())
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rtc::rtp::Header;
 
     #[test]
     fn video_reorder_recovers_a_late_middle_fragment_across_sequence_wrap() {
         let mut reorder = VideoReorder::default();
         let mut frames = Vec::new();
-        reorder.push(fragment(65534, 100, false, &[0x7c, 0x85, 1]), |frame| {
-            frames.push(frame)
-        });
-        reorder.push(fragment(0, 100, true, &[0x7c, 0x45, 3]), |frame| {
-            frames.push(frame)
-        });
+        reorder.push(
+            fragment(65534, 100, false, &[0x7c, 0x85, 1]),
+            |timestamp, frame| frames.push((timestamp, frame)),
+        );
+        reorder.push(
+            fragment(0, 100, true, &[0x7c, 0x45, 3]),
+            |timestamp, frame| frames.push((timestamp, frame)),
+        );
         assert!(frames.is_empty());
-        reorder.push(fragment(65535, 100, false, &[0x7c, 0x05, 2]), |frame| {
-            frames.push(frame)
-        });
-        assert_eq!(frames, [Bytes::from_static(&[0, 0, 0, 1, 0x65, 1, 2, 3])]);
+        reorder.push(
+            fragment(65535, 100, false, &[0x7c, 0x05, 2]),
+            |timestamp, frame| frames.push((timestamp, frame)),
+        );
+        assert_eq!(
+            frames,
+            [(100, Bytes::from_static(&[0, 0, 0, 1, 0x65, 1, 2, 3]))]
+        );
         assert!(reorder.deadline.is_none());
     }
 

@@ -781,7 +781,7 @@ checksum = "87a0cf66fd1eb2fb7b822cb78370d82303750809bc6ba855f3f58e517d3238db"
 
 [[package]]
 name = "bunker-audio"
-version = "0.3.7"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "cpal",
@@ -791,7 +791,7 @@ dependencies = [
 
 [[package]]
 name = "bunker-capture"
-version = "0.3.7"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "ashpd",
@@ -806,25 +806,29 @@ dependencies = [
 
 [[package]]
 name = "bunker-client"
-version = "0.3.7"
+version = "0.4.0"
 dependencies = [
  "anyhow",
+ "ashpd",
+ "base64 0.22.1",
  "bunker-audio",
  "bunker-capture",
  "bunker-core",
  "bunker-media",
  "bunker-network",
  "bytes",
+ "chrono",
  "eframe",
  "image",
  "tokio",
  "tokio-util",
  "url",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "bunker-core"
-version = "0.3.7"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "directories",
@@ -837,7 +841,7 @@ dependencies = [
 
 [[package]]
 name = "bunker-media"
-version = "0.3.7"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "fast_image_resize",
@@ -846,7 +850,7 @@ dependencies = [
 
 [[package]]
 name = "bunker-network"
-version = "0.3.7"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -869,7 +873,7 @@ dependencies = [
 
 [[package]]
 name = "bunker-server"
-version = "0.3.7"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -2780,6 +2784,8 @@ dependencies = [
  "num-traits",
  "png",
  "tiff",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]

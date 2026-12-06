@@ -14,6 +14,7 @@ use bunker_core::{Settings, ShareSettings};
 use bunker_media::{Encoder, Scaler};
 use bunker_network::{Control, Route};
 use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
 
 #[derive(Clone, PartialEq)]
 pub enum ShareState {
@@ -66,12 +67,14 @@ pub struct Share {
     pub system_error: watch::Receiver<Option<String>>,
     pub settings: watch::Sender<ShareConfig>,
     stop: Arc<AtomicBool>,
+    request: CancellationToken,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Drop for Share {
     fn drop(&mut self) {
         self.stop.store(true, Relaxed);
+        self.request.cancel();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -90,13 +93,21 @@ pub fn start(
     let (settings, config) = watch::channel(settings);
     let stop = Arc::new(AtomicBool::new(false));
     let thread_stop = stop.clone();
+    let request = CancellationToken::new();
+    let cancel_request = request.clone();
     let handle = runtime.handle().clone();
     let thread = std::thread::Builder::new()
         .name("bunker-share".into())
         .spawn(move || {
-            let grant = match handle.block_on(bunker_capture::request()) {
-                Ok(grant) => grant,
-                Err(error) => {
+            let grant = match handle.block_on(async {
+                tokio::select! {
+                    _ = cancel_request.cancelled() => None,
+                    result = bunker_capture::request() => Some(result),
+                }
+            }) {
+                None => return,
+                Some(Ok(grant)) => grant,
+                Some(Err(error)) => {
                     updates.send_replace(ShareState::Error(error.to_string()));
                     wake();
                     return;
@@ -154,6 +165,7 @@ pub fn start(
         system_error,
         settings,
         stop,
+        request,
         thread: Some(thread),
     })
 }
@@ -221,6 +233,7 @@ fn run(
             active_settings = wanted;
             encoder = Encoder::new(active_settings.bitrate_kbps * 1000, active_settings.fps)?;
             next_keyframe = now;
+            next_frame = now;
             repeat_keyframe = true;
         }
         if last_keyframe.is_none_or(|last: Instant| last.elapsed() >= STARTUP_KEYFRAME_DELAY)
@@ -229,7 +242,10 @@ fn run(
             next_keyframe = now;
         }
         let keyframe_due = now >= next_keyframe;
-        if !watching || now < next_frame || !(frame_pending || keyframe_due) {
+        if !watching
+            || now + Duration::from_millis(2) < next_frame
+            || !(frame_pending || keyframe_due)
+        {
             continue;
         }
         let Some(frame) = latest.as_ref() else {
@@ -239,13 +255,16 @@ fn run(
         let Ok(permit) = control.video.try_reserve() else {
             continue;
         };
-        next_frame = now + Duration::from_secs_f64(1.0 / f64::from(active_settings.fps.max(1)));
+        let interval = Duration::from_secs_f64(1.0 / f64::from(active_settings.fps.max(1)));
+        // Keep the cadence on a steady clock when capture arrives slightly
+        // early or late. Reset after a long pause instead of encoding a burst.
+        next_frame = (next_frame + interval).max(now + interval / 2);
         let target = active_settings.resolution.target(frame.width, frame.height);
         let scaled = scaler.scale(&frame.data, frame.width, frame.height, target)?;
         if keyframe_due {
             encoder.force_keyframe();
         }
-        if let Some(unit) = encoder.encode(&scaled, target.0, target.1)? {
+        if let Some(unit) = encoder.encode(scaled, target.0, target.1)? {
             permit.send(bytes::Bytes::from(unit));
             if keyframe_due {
                 last_keyframe = Some(now);

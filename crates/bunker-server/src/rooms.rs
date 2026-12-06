@@ -1,7 +1,7 @@
 use std::{
     collections::{BTreeMap, HashMap},
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use axum::{
@@ -15,11 +15,12 @@ use axum::{
     routing::get,
 };
 use bunker_core::{
-    ClientMessage, Description, MAX_FRAME, MediaControl, Member, Profile, ROOM_CAPACITY,
+    ChatContent, ChatHistory, ChatMessage, ChatReject, ClientMessage, Description, MAX_CHAT_FRAME,
+    MAX_FRAME, MediaControl, Member, Profile, ROOM_CAPACITY, ROOM_CHAT_HEADER, ROOM_CHAT_VERSION,
     ROOMS_PATH, RoomError, ServerMessage, new_token, valid_token,
 };
 use tokio::{
-    sync::{Semaphore, mpsc},
+    sync::{Semaphore, mpsc, watch},
     time::{interval, timeout},
 };
 
@@ -42,11 +43,13 @@ struct Registry {
 struct Room {
     members: BTreeMap<u64, Entry>,
     vacant_since: Option<Instant>,
+    chat: watch::Sender<ChatHistory>,
 }
 
 struct Entry {
     profile: Profile,
     outgoing: mpsc::Sender<ServerMessage>,
+    sharing: bool,
 }
 
 struct Membership {
@@ -126,6 +129,7 @@ impl Rooms {
                     Room {
                         members: BTreeMap::new(),
                         vacant_since: None,
+                        chat: watch::Sender::new(ChatHistory::default()),
                     },
                 );
                 token
@@ -144,13 +148,35 @@ impl Rooms {
             })
             .map_err(|_| RoomError::Busy)?;
         room.vacant_since = None;
-        room.members.insert(id, Entry { profile, outgoing });
+        room.members.insert(
+            id,
+            Entry {
+                profile,
+                outgoing,
+                sharing: false,
+            },
+        );
         room.publish_roster();
+        for (&from, entry) in &room.members {
+            if entry.sharing {
+                let _ = room.members[&id].outgoing.try_send(ServerMessage::Media {
+                    from,
+                    control: MediaControl::Sharing(true),
+                });
+            }
+        }
         Ok(Membership {
             rooms: self.clone(),
             token,
             id,
         })
+    }
+
+    pub fn expire_vacant_rooms(&self) {
+        self.registry.lock().unwrap().rooms.retain(|_, room| {
+            room.vacant_since
+                .is_none_or(|since| since.elapsed() < self.grace)
+        });
     }
 }
 
@@ -173,12 +199,50 @@ impl Room {
 }
 
 impl Membership {
-    fn media(&self, to: u64, control: MediaControl) {
+    fn chat_history(&self) -> watch::Receiver<ChatHistory> {
+        self.rooms.registry.lock().unwrap().rooms[&self.token]
+            .chat
+            .subscribe()
+    }
+
+    fn post_chat(&self, nonce: u64, mut content: ChatContent) -> Result<(), ChatReject> {
+        if !content.is_valid() {
+            return Err(ChatReject::Invalid);
+        }
+        content.text = content.text.trim().to_owned();
+        let sent_at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
         let registry = self.rooms.registry.lock().unwrap();
-        let Some(room) = registry.rooms.get(&self.token) else {
+        let room = registry.rooms.get(&self.token).ok_or(ChatReject::Busy)?;
+        let author = room.members.get(&self.id).ok_or(ChatReject::Busy)?;
+        room.chat.send_modify(|history| {
+            let id = history.messages().back().map_or(1, |last| last.id + 1);
+            history.push(Arc::new(ChatMessage {
+                id,
+                nonce,
+                author_id: self.id,
+                author: author.profile.clone(),
+                sent_at,
+                content,
+            }));
+        });
+        Ok(())
+    }
+
+    fn media(&self, to: u64, control: MediaControl) {
+        let mut registry = self.rooms.registry.lock().unwrap();
+        let Some(room) = registry.rooms.get_mut(&self.token) else {
             return;
         };
-        if to == 0 {
+        if to == 0
+            && let MediaControl::Sharing(sharing) = control
+        {
+            let Some(sender) = room.members.get_mut(&self.id) else {
+                return;
+            };
+            sender.sharing = sharing;
             for (&id, entry) in &room.members {
                 if id != self.id {
                     let _ = entry.outgoing.try_send(ServerMessage::Media {
@@ -187,7 +251,8 @@ impl Membership {
                     });
                 }
             }
-        } else if to != self.id
+        } else if matches!(control, MediaControl::Subscribe | MediaControl::Unsubscribe)
+            && to != self.id
             && let Some(peer) = room.members.get(&to)
         {
             let _ = peer.outgoing.try_send(ServerMessage::Media {
@@ -198,24 +263,10 @@ impl Membership {
     }
 
     fn signal(&self, to: u64, description: Description) {
-        let kind = match &description {
-            Description::Offer(_) => "offer",
-            Description::Answer(_) => "answer",
-        };
-        let len = match &description {
-            Description::Offer(sdp) | Description::Answer(sdp) => sdp.len(),
-        };
-        eprintln!(
-            "debug signal from={} to={to} kind={kind} len={len} valid={} order_ok={}",
-            self.id,
-            description.valid_size(),
-            matches!(&description, Description::Offer(_)) == (self.id < to)
-        );
         if to == self.id
             || !description.valid_size()
             || matches!(&description, Description::Offer(_)) != (self.id < to)
         {
-            eprintln!("debug signal dropped from={} to={to}", self.id);
             return;
         }
         let registry = self.rooms.registry.lock().unwrap();
@@ -224,17 +275,10 @@ impl Membership {
             .get(&self.token)
             .and_then(|room| room.members.get(&to))
         {
-            let sent = peer.outgoing.try_send(ServerMessage::Signal {
+            let _ = peer.outgoing.try_send(ServerMessage::Signal {
                 from: self.id,
                 description,
             });
-            eprintln!(
-                "debug signal forwarded from={} to={to} ok={}",
-                self.id,
-                sent.is_ok()
-            );
-        } else {
-            eprintln!("debug signal no target member from={} to={to}", self.id);
         }
     }
 }
@@ -273,16 +317,27 @@ async fn upgrade(
     if !rooms.registry.lock().unwrap().upgrades.allow(40.0, 10.0) {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     }
-    socket
-        .max_message_size(MAX_FRAME)
-        .max_frame_size(MAX_FRAME)
+    let chat = headers
+        .get(ROOM_CHAT_HEADER)
+        .is_some_and(|version| version == ROOM_CHAT_VERSION);
+    let limit = if chat { MAX_CHAT_FRAME } else { MAX_FRAME };
+    let mut response = socket
+        .max_message_size(limit)
+        .max_frame_size(limit)
         .read_buffer_size(4096)
         .write_buffer_size(4096)
-        .max_write_buffer_size(MAX_FRAME * 2)
+        .max_write_buffer_size(limit * 2)
         .on_upgrade(move |socket| async move {
             let _permit = permit;
-            session(socket, rooms).await;
-        })
+            session(socket, rooms, chat).await;
+        });
+    if chat {
+        response.headers_mut().insert(
+            ROOM_CHAT_HEADER,
+            header::HeaderValue::from_static(ROOM_CHAT_VERSION),
+        );
+    }
+    response
 }
 
 async fn send(socket: &mut WebSocket, message: ServerMessage) -> anyhow::Result<()> {
@@ -291,11 +346,37 @@ async fn send(socket: &mut WebSocket, message: ServerMessage) -> anyhow::Result<
     Ok(())
 }
 
-async fn session(mut socket: WebSocket, rooms: Arc<Rooms>) {
+async fn next_chat(
+    history: &mut Option<watch::Receiver<ChatHistory>>,
+    after: u64,
+) -> Arc<ChatMessage> {
+    let Some(history) = history.as_mut() else {
+        return std::future::pending().await;
+    };
+    loop {
+        if let Some(message) = history
+            .borrow_and_update()
+            .messages()
+            .iter()
+            .find(|message| message.id > after)
+            .cloned()
+        {
+            return message;
+        }
+        if history.changed().await.is_err() {
+            return std::future::pending().await;
+        }
+    }
+}
+
+async fn session(mut socket: WebSocket, rooms: Arc<Rooms>, chat: bool) {
     let Ok(Some(Ok(Message::Text(text)))) = timeout(Duration::from_secs(5), socket.recv()).await
     else {
         return;
     };
+    if text.len() > MAX_FRAME {
+        return;
+    }
     let (outgoing, mut messages) = mpsc::channel(32);
     let member = match serde_json::from_str(&text)
         .map_err(|_| RoomError::Invalid)
@@ -307,6 +388,16 @@ async fn session(mut socket: WebSocket, rooms: Arc<Rooms>) {
             return;
         }
     };
+    // Chat replay can start immediately after this first membership message.
+    let Some(joined) = messages.recv().await else {
+        return;
+    };
+    if send(&mut socket, joined).await.is_err() {
+        return;
+    }
+    let mut history = chat.then(|| member.chat_history());
+    let mut cursor = 0;
+    let mut chat_rate = Rate::new(5.0);
     let mut remaining = Rate::new(16.0);
     let mut heartbeat = interval(Duration::from_secs(10));
     let mut last_input = Instant::now();
@@ -321,8 +412,20 @@ async fn session(mut socket: WebSocket, rooms: Arc<Rooms>) {
                 }
                 match frame {
                     Message::Text(payload) => match serde_json::from_str(&payload) {
-                        Ok(ClientMessage::Signal { to, description }) => member.signal(to, description),
-                        Ok(ClientMessage::Media { to, control }) => member.media(to, control),
+                        Ok(ClientMessage::Signal { to, description }) if payload.len() <= MAX_FRAME => member.signal(to, description),
+                        Ok(ClientMessage::Media { to, control }) if payload.len() <= MAX_FRAME => member.media(to, control),
+                        Ok(ClientMessage::ChatPost { nonce, content }) if chat => {
+                            let result = if chat_rate.allow(5.0, 1.0) {
+                                member.post_chat(nonce, content)
+                            } else {
+                                Err(ChatReject::RateLimited)
+                            };
+                            if let Err(reason) = result
+                                && send(&mut socket, ServerMessage::ChatRejected { nonce, reason }).await.is_err()
+                            {
+                                break;
+                            }
+                        }
                         _ => break,
                     },
                     Message::Close(_) => break,
@@ -332,6 +435,10 @@ async fn session(mut socket: WebSocket, rooms: Arc<Rooms>) {
             }
             Some(message) = messages.recv() => {
                 if send(&mut socket, message).await.is_err() { break }
+            }
+            message = next_chat(&mut history, cursor) => {
+                cursor = message.id;
+                if send(&mut socket, ServerMessage::Chat { message }).await.is_err() { break }
             }
             _ = heartbeat.tick() => {
                 if last_input.elapsed() >= Duration::from_secs(30)
@@ -365,6 +472,14 @@ mod tests {
             .ok()
             .unwrap();
         let token = host.token.clone();
+        host.post_chat(
+            1,
+            ChatContent {
+                text: "Room history".into(),
+                image: None,
+            },
+        )
+        .unwrap();
         let join = || ClientMessage::Join {
             profile: profile.clone(),
             token: token.clone(),
@@ -382,6 +497,8 @@ mod tests {
         drop(guests);
         let (tx, _rx4) = mpsc::channel(4);
         let returning = rooms.enter(join(), tx).ok().unwrap();
+        let history = returning.chat_history();
+        assert_eq!(history.borrow().messages()[0].content.text, "Room history");
         drop(returning);
         rooms
             .registry
@@ -391,6 +508,8 @@ mod tests {
             .get_mut(&token)
             .unwrap()
             .vacant_since = Some(Instant::now() - Duration::from_secs(31));
+        rooms.expire_vacant_rooms();
+        assert!(!rooms.registry.lock().unwrap().rooms.contains_key(&token));
         let (tx, _rx5) = mpsc::channel(4);
         assert!(matches!(rooms.enter(join(), tx), Err(RoomError::Missing)));
     }

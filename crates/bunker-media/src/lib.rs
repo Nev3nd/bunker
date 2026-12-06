@@ -85,6 +85,7 @@ impl Encoder {
 #[derive(Default)]
 pub struct Scaler {
     resizer: fast_image_resize::Resizer,
+    destination: Option<fast_image_resize::images::Image<'static>>,
 }
 
 impl Scaler {
@@ -92,33 +93,40 @@ impl Scaler {
         Self::default()
     }
 
-    /// Bilinear scale of packed BGRx/BGRA rows; identical sizes copy through.
-    pub fn scale(
-        &mut self,
-        bgra: &[u8],
+    /// Bilinear scale of packed BGRx/BGRA rows. Reuse the output buffer.
+    pub fn scale<'a>(
+        &'a mut self,
+        bgra: &'a [u8],
         width: u32,
         height: u32,
         target: (u32, u32),
-    ) -> Result<Vec<u8>> {
+    ) -> Result<&'a [u8]> {
         if (width, height) == target {
-            return Ok(bgra.to_vec());
+            return Ok(bgra);
         }
-        let source = fast_image_resize::images::Image::from_vec_u8(
+        let source = fast_image_resize::images::ImageRef::new(
             width,
             height,
-            bgra.to_vec(),
+            bgra,
             fast_image_resize::PixelType::U8x4,
         )?;
-        let mut destination = fast_image_resize::images::Image::new(
-            target.0,
-            target.1,
-            fast_image_resize::PixelType::U8x4,
-        );
+        if self
+            .destination
+            .as_ref()
+            .is_none_or(|image| (image.width(), image.height()) != target)
+        {
+            self.destination = Some(fast_image_resize::images::Image::new(
+                target.0,
+                target.1,
+                fast_image_resize::PixelType::U8x4,
+            ));
+        }
+        let destination = self.destination.as_mut().unwrap();
         let options = fast_image_resize::ResizeOptions::new().resize_alg(
             fast_image_resize::ResizeAlg::Convolution(fast_image_resize::FilterType::Bilinear),
         );
-        self.resizer.resize(&source, &mut destination, &options)?;
-        Ok(destination.into_vec())
+        self.resizer.resize(&source, destination, &options)?;
+        Ok(destination.buffer())
     }
 }
 

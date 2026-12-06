@@ -1,4 +1,10 @@
-use std::time::Duration;
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    },
+    time::Duration,
+};
 
 use anyhow::{Context, Result, bail};
 use bunker_core::Description;
@@ -7,7 +13,7 @@ use tokio::{sync::mpsc, time::timeout};
 use tokio_util::sync::CancellationToken;
 use webrtc::peer_connection::RTCPeerConnectionState;
 
-use crate::{Packet, PeerStats, Route, VideoPacket, peer::Peer};
+use crate::{Packet, PeerStats, Route, VideoFrame, VideoPacket, peer::Peer};
 
 #[derive(Clone)]
 pub struct Transport {
@@ -19,6 +25,7 @@ pub struct Transport {
     pub video: mpsc::Sender<VideoPacket>,
     pub system: mpsc::Sender<Packet>,
     pub events: mpsc::Sender<Event>,
+    pub video_dropped: Arc<AtomicBool>,
 }
 
 pub enum Event {
@@ -31,7 +38,8 @@ pub enum Event {
 pub struct Link {
     pub signal: mpsc::Sender<Description>,
     pub audio: mpsc::Sender<Bytes>,
-    pub video: mpsc::Sender<Bytes>,
+    video: mpsc::Sender<VideoFrame>,
+    video_needs_keyframe: AtomicBool,
     pub system: mpsc::Sender<Bytes>,
     stop: CancellationToken,
 }
@@ -46,13 +54,13 @@ impl Link {
     pub fn spawn(id: u64, offerer: bool, transport: Transport) -> Self {
         let (signal, mut descriptions) = mpsc::channel(4);
         let (audio, mut frames) = mpsc::channel(3);
-        let (video, mut video_frames) = mpsc::channel(3);
+        let (video, video_frames) = mpsc::channel(2);
         let (system, mut system_frames) = mpsc::channel(3);
         let stop = CancellationToken::new();
         let cancel = stop.clone();
         tokio::spawn(async move {
             let init = Peer::new(id, &transport);
-            let mut peer = match tokio::select! {
+            let (mut peer, writer) = match tokio::select! {
                 _ = cancel.cancelled() => return,
                 peer = init => peer,
             } {
@@ -67,7 +75,8 @@ impl Link {
             };
             let outcome = tokio::select! {
                 _ = cancel.cancelled() => Ok(()),
-                result = run(&mut peer, offerer, &transport.events, &mut descriptions, &mut frames, &mut video_frames, &mut system_frames) => result,
+                result = run(&mut peer, offerer, &transport.events, &mut descriptions, &mut frames, &mut system_frames) => result,
+                () = writer.run(video_frames, &transport.video_dropped) => Ok(()),
             };
             if let Err(error) = outcome {
                 let _ = transport
@@ -81,8 +90,23 @@ impl Link {
             signal,
             audio,
             video,
+            video_needs_keyframe: AtomicBool::new(true),
             system,
             stop,
+        }
+    }
+
+    pub fn send_video(&self, frame: &VideoFrame, dropped: &AtomicBool) {
+        if self.video_needs_keyframe.load(Relaxed) && !frame.keyframe {
+            return;
+        }
+        match self.video.try_send(frame.clone()) {
+            Ok(()) => self.video_needs_keyframe.store(false, Relaxed),
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                self.video_needs_keyframe.store(true, Relaxed);
+                dropped.store(true, Relaxed);
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {}
         }
     }
 }
@@ -93,7 +117,6 @@ async fn run(
     events: &mpsc::Sender<Event>,
     descriptions: &mut mpsc::Receiver<Description>,
     frames: &mut mpsc::Receiver<Bytes>,
-    video_frames: &mut mpsc::Receiver<Bytes>,
     system_frames: &mut mpsc::Receiver<Bytes>,
 ) -> Result<()> {
     let deadline = tokio::time::sleep(Duration::from_secs(24));
@@ -152,6 +175,7 @@ async fn run(
                     }
                     RTCPeerConnectionState::Disconnected => {
                         peer.route = None;
+                        peer.video_disconnected();
                         deadline.as_mut().reset(tokio::time::Instant::now() + Duration::from_secs(20));
                         events.send(Event::Route(peer.id, None)).await?;
                     }
@@ -162,11 +186,6 @@ async fn run(
             Some(frame) = frames.recv() => {
                 if peer.route.is_some() {
                     timeout(Duration::from_secs(2), peer.send(frame)).await??;
-                }
-            }
-            Some(frame) = video_frames.recv() => {
-                if peer.route.is_some() {
-                    timeout(Duration::from_secs(2), peer.send_video(frame)).await??;
                 }
             }
             Some(frame) = system_frames.recv() => {

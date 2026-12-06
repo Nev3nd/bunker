@@ -28,6 +28,14 @@ async fn main() -> Result<()> {
     let state = Arc::new(rooms::Rooms::new(Duration::from_secs(
         config.reconnect_grace_seconds,
     )));
+    let expiry = state.clone();
+    tokio::spawn(async move {
+        let mut timer = tokio::time::interval(Duration::from_secs(5));
+        loop {
+            timer.tick().await;
+            expiry.expire_vacant_rooms();
+        }
+    });
     let listener = std::net::TcpListener::bind(config.bind)?;
     eprintln!("Bunker signaling listening on {}", listener.local_addr()?);
     let handle = axum_server::Handle::new();

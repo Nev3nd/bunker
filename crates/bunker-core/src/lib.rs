@@ -8,6 +8,9 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
+mod chat;
+pub use chat::*;
+
 pub const DEFAULT_SERVER: &str = "wss://127.0.0.1:7443/v3/rooms";
 pub const ROOMS_PATH: &str = "/v3/rooms";
 pub const AVATARS: &[&str] = &[
@@ -343,6 +346,10 @@ pub struct Member {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClientMessage {
+    ChatPost {
+        nonce: u64,
+        content: ChatContent,
+    },
     Create {
         profile: Profile,
     },
@@ -364,11 +371,31 @@ pub enum ClientMessage {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerMessage {
-    Joined { id: u64, token: String },
-    Roster { members: Vec<Member> },
-    Signal { from: u64, description: Description },
-    Media { from: u64, control: MediaControl },
-    Error { code: RoomError },
+    Chat {
+        message: std::sync::Arc<ChatMessage>,
+    },
+    ChatRejected {
+        nonce: u64,
+        reason: ChatReject,
+    },
+    Joined {
+        id: u64,
+        token: String,
+    },
+    Roster {
+        members: Vec<Member>,
+    },
+    Signal {
+        from: u64,
+        description: Description,
+    },
+    Media {
+        from: u64,
+        control: MediaControl,
+    },
+    Error {
+        code: RoomError,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -9,24 +9,28 @@ use bunker_core::{
     AVATARS, ClientMessage, Invitation, Language, Profile, ROOM_CAPACITY, Resolution, Settings,
     VoiceMode, server_url, valid_name,
 };
-use bunker_network::{Options, Route};
+use bunker_network::{Options, Route, Status};
 use eframe::egui::{
     self, Align, Button, Color32, Frame, Layout, Margin, RichText, Stroke, Ui, Vec2,
 };
 use tokio::runtime::Runtime;
 
 use crate::{
+    call_ui::{self, Icon},
+    chat::{self, Chat},
     locale::Text,
     video::{self, ShareState},
-    voice::{Call, MicTest},
+    voice::{Call, LocalAudio, MicTest},
 };
 
-const BACKGROUND: Color32 = Color32::from_rgb(20, 23, 28);
-const PANEL: Color32 = Color32::from_rgb(30, 35, 42);
-const BORDER: Color32 = Color32::from_rgb(56, 65, 77);
-const ACCENT: Color32 = Color32::from_rgb(159, 190, 218);
-const MUTED: Color32 = Color32::from_rgb(167, 180, 193);
-const WARNING: Color32 = Color32::from_rgb(241, 161, 142);
+const BACKGROUND: Color32 = Color32::from_rgb(25, 30, 37);
+const RAIL: Color32 = Color32::from_rgb(15, 20, 26);
+pub(crate) const PANEL: Color32 = Color32::from_rgb(31, 39, 47);
+pub(crate) const BORDER: Color32 = Color32::from_rgb(52, 65, 73);
+pub(crate) const ACCENT: Color32 = Color32::from_rgb(147, 222, 200);
+pub(crate) const MUTED: Color32 = Color32::from_rgb(167, 184, 191);
+pub(crate) const WARNING: Color32 = Color32::from_rgb(247, 162, 150);
+const SELECTED: Color32 = Color32::from_rgb(44, 66, 66);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Page {
@@ -35,6 +39,12 @@ enum Page {
     Modes,
     Settings,
     Room,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RoomTab {
+    Chat,
+    Voice,
 }
 
 pub struct Bunker {
@@ -56,9 +66,13 @@ pub struct Bunker {
     error: Option<String>,
     copied: bool,
     call: Option<Call>,
+    room_invite: Option<Invitation>,
+    rejoining: Option<LocalAudio>,
+    room_tab: RoomTab,
+    chat: Chat,
     share: Option<video::Share>,
     watching: Option<u64>,
-    fullscreen: bool,
+    expanded_video: bool,
     video_textures: BTreeMap<u64, (egui::TextureHandle, Arc<bunker_media::RgbaFrame>)>,
     runtime: Runtime,
 }
@@ -73,8 +87,14 @@ impl Bunker {
     ) -> Self {
         let mut visuals = egui::Visuals::dark();
         visuals.panel_fill = BACKGROUND;
-        visuals.extreme_bg_color = PANEL;
-        visuals.selection.bg_fill = Color32::from_rgb(66, 94, 122);
+        visuals.extreme_bg_color = RAIL;
+        visuals.selection.bg_fill = SELECTED;
+        visuals.widgets.inactive.bg_fill = Color32::from_rgb(46, 57, 65);
+        visuals.widgets.inactive.weak_bg_fill = visuals.widgets.inactive.bg_fill;
+        visuals.widgets.hovered.bg_fill = Color32::from_rgb(58, 75, 79);
+        visuals.widgets.hovered.weak_bg_fill = visuals.widgets.hovered.bg_fill;
+        visuals.widgets.active.bg_fill = SELECTED;
+        visuals.widgets.active.weak_bg_fill = SELECTED;
         ctx.set_visuals(visuals);
         let pixels = image::load_from_memory(include_bytes!("../../../assets/bunker-emoji.png"))
             .expect("bundled emoji atlas")
@@ -113,9 +133,13 @@ impl Bunker {
             error: None,
             copied: false,
             call: None,
+            room_invite: None,
+            rejoining: None,
+            room_tab: RoomTab::Chat,
+            chat: Chat::default(),
             share: None,
             watching: None,
-            fullscreen: false,
+            expanded_video: false,
             video_textures: BTreeMap::new(),
             runtime,
         }
@@ -252,24 +276,52 @@ impl Bunker {
             self.edit_profile();
             return;
         }
-        let (server, hello) = if join {
+        let invitation = if join {
             let Ok(invitation) = Invitation::parse(&self.invite, &self.settings.server) else {
                 self.error = Some(self.t(Text::BadInvite).into());
                 return;
             };
-            (
-                invitation.server,
-                ClientMessage::Join {
-                    profile,
-                    token: invitation.token,
-                },
-            )
+            Some(invitation)
         } else {
-            let Ok(server) = server_url(&self.settings.server) else {
+            if server_url(&self.settings.server).is_err() {
                 self.error = Some(self.t(Text::BadServer).into());
                 return;
-            };
-            (server, ClientMessage::Create { profile })
+            }
+            None
+        };
+        match self.open_call(ctx, invitation.as_ref(), LocalAudio::default()) {
+            Ok(call) => {
+                self.invite.clear();
+                self.call = Some(call);
+                self.room_invite = invitation;
+                self.room_tab = RoomTab::Chat;
+                self.chat = Chat::default();
+                self.copied = false;
+                self.go(Page::Room);
+            }
+            Err(error) => self.error = Some(error.to_string()),
+        }
+    }
+
+    fn open_call(
+        &self,
+        ctx: &egui::Context,
+        invite: Option<&Invitation>,
+        local: LocalAudio,
+    ) -> anyhow::Result<Call> {
+        let profile = self.settings.profile();
+        let (server, hello) = match invite {
+            Some(invite) => (
+                invite.server.clone(),
+                ClientMessage::Join {
+                    profile,
+                    token: invite.token.clone(),
+                },
+            ),
+            None => (
+                server_url(&self.settings.server)?,
+                ClientMessage::Create { profile },
+            ),
         };
         let options = Options {
             server,
@@ -286,19 +338,45 @@ impl Bunker {
             }),
         };
         let ctx = ctx.clone();
-        match Call::spawn(
+        Call::spawn(
             &self.runtime,
             options,
             self.settings.audio.clone(),
+            local,
             move || ctx.request_repaint(),
-        ) {
-            Ok(call) => {
-                self.invite.clear();
-                self.call = Some(call);
-                self.copied = false;
-                self.go(Page::Room);
+        )
+    }
+
+    fn clear_media(&mut self) {
+        self.share = None;
+        self.watching = None;
+        self.expanded_video = false;
+        self.video_textures.clear();
+    }
+
+    fn reconnect(&mut self) {
+        if self.room_invite.is_some()
+            && self.rejoining.is_none()
+            && let Some(call) = &self.call
+        {
+            self.rejoining = Some(call.local_audio());
+            call.close();
+            self.clear_media();
+            self.error = None;
+        }
+    }
+
+    fn poll_reconnect(&mut self, ctx: &egui::Context) {
+        if let (Some(local), Some(call), Some(invite)) =
+            (self.rejoining, &self.call, &self.room_invite)
+            && call.is_closed()
+        {
+            self.rejoining = None;
+            self.chat.reconnect(&call.control);
+            match self.open_call(ctx, Some(invite), local) {
+                Ok(call) => self.call = Some(call),
+                Err(error) => self.error = Some(error.to_string()),
             }
-            Err(error) => self.error = Some(error.to_string()),
         }
     }
 
@@ -322,11 +400,6 @@ impl Bunker {
                 .line_segment([pos(8.0, 13.0), pos(14.0, 13.0)], Stroke::new(1.7, ACCENT));
             ui.label(RichText::new("BUNKER").strong().size(17.0));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if matches!(self.page, Page::Home | Page::Room)
-                    && ui.button(self.t(Text::Settings)).clicked()
-                {
-                    self.edit_settings(ui.ctx());
-                }
                 if (matches!(self.page, Page::Modes | Page::Settings)
                     || self.page == Page::Profile && valid_name(&self.settings.name))
                     && ui.button(self.t(Text::Back)).clicked()
@@ -508,8 +581,7 @@ impl Bunker {
         }
     }
 
-    fn audio_settings(&mut self, ui: &mut Ui, language: Language) {
-        let t = |text: Text| text.get(language);
+    fn poll_devices(&mut self) {
         if let Some(result) = self
             .device_scan
             .as_ref()
@@ -521,6 +593,10 @@ impl Bunker {
                 Err(error) => self.error = Some(error.to_string()),
             }
         }
+    }
+
+    fn audio_settings(&mut self, ui: &mut Ui, language: Language) {
+        let t = |text: Text| text.get(language);
         ui.horizontal(|ui| {
             ui.label(RichText::new(t(Text::Audio)).strong());
             if ui.button(t(Text::Refresh)).clicked() {
@@ -611,9 +687,38 @@ impl Bunker {
             return;
         };
         let state = call.state.borrow().clone();
-        heading(ui, self.t(Text::Room));
-        ui.label(RichText::new(self.t(Text::RoomDirect)).color(MUTED));
-        let status = if state.error.is_some() {
+        if self.room_invite.is_none()
+            && let Some(link) = &state.link
+        {
+            self.room_invite = Invitation::parse(link, &self.settings.server).ok();
+        }
+        if state.error.is_some() {
+            self.clear_media();
+        }
+        if let Some(id) = self.watching
+            && !state.sharing.contains(&id)
+        {
+            self.watching = None;
+            self.expanded_video = false;
+            self.video_textures.clear();
+        }
+        if self.expanded_video
+            && let Some(id) = self.watching
+        {
+            if ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+                self.expanded_video = false;
+            } else {
+                egui::CentralPanel::default()
+                    .frame(Frame::new().fill(RAIL))
+                    .show(ui, |ui| {
+                        self.screen_player(ui, &state, id, true);
+                    });
+                return;
+            }
+        }
+        let status = if self.rejoining.is_some() {
+            Text::Reconnecting
+        } else if state.error.is_some() {
             Text::Error
         } else if !state.routes.is_empty() {
             Text::Connected
@@ -624,85 +729,252 @@ impl Bunker {
         } else {
             Text::ConnectingServer
         };
-        ui.label(RichText::new(self.t(status)).color(ACCENT).strong());
-        if let Some(error) = &state.error {
-            ui.colored_label(WARNING, error);
-        }
-        if state.signaling_lost {
-            ui.colored_label(WARNING, self.t(Text::Lost));
-        }
-        let levels = call.levels.borrow().clone();
-        if self.settings.audio.mode == VoiceMode::PushToTalk {
-            ui.label(self.t(Text::HoldV));
-        }
-        if !levels.backend.is_empty() {
-            ui.label(RichText::new(levels.backend).color(MUTED));
-        }
-        if let Some(error) = &levels.input_error {
-            ui.colored_label(WARNING, format!("{} · {error}", self.t(Text::Microphone)));
-        } else if call.controls.muted.load(Relaxed) {
-            ui.label(self.t(Text::MicMuted));
-        } else {
-            ui.add(
-                egui::ProgressBar::new(f32::from(levels.input_percent) / 100.0)
-                    .text(self.t(Text::InputSignal)),
-            );
-        }
-        if let Some(error) = &levels.output_error {
-            ui.colored_label(WARNING, format!("{} · {error}", self.t(Text::Playback)));
-        }
-        if let Some(link) = state
-            .link
-            .filter(|_| !state.signaling_lost && state.error.is_none())
-            && ui
-                .button(self.t(if self.copied {
-                    Text::Copied
-                } else {
-                    Text::Copy
-                }))
-                .clicked()
-        {
-            ui.ctx().copy_text(link);
-            self.copied = true;
-        }
-        if !state.members.is_empty() {
-            card(ui, |ui| {
-                ui.label(
-                    RichText::new(format!(
-                        "{}  {}/{}",
-                        self.t(Text::Members),
-                        state.members.len(),
-                        ROOM_CAPACITY
-                    ))
-                    .strong(),
-                );
-                for member in &state.members {
-                    ui.push_id(member.id, |ui| {
+        let sidebar = ui.available_width() >= 830.0;
+        let roster = ui.available_width() >= 1060.0;
+        self.rail(ui);
+        if sidebar {
+            egui::Panel::left("room-channels")
+                .exact_size(202.0)
+                .resizable(false)
+                .frame(Frame::new().fill(PANEL).inner_margin(Margin::same(13)))
+                .show(ui, |ui| {
+                    ui.label(RichText::new(self.t(Text::Room)).size(20.0).strong());
+                    ui.label(RichText::new(self.t(Text::RoomDirect)).color(MUTED).small());
+                    ui.add_space(14.0);
+                    ui.label(
+                        RichText::new(self.t(Text::Channels))
+                            .color(MUTED)
+                            .small()
+                            .strong(),
+                    );
+                    self.channels(ui, true);
+                    ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
                         ui.horizontal(|ui| {
-                            avatar(ui, &self.emoji, &member.profile, 30.0);
-                            ui.label(RichText::new(&member.profile.name).strong());
-                            if state.own_id == Some(member.id) {
-                                ui.label(RichText::new(self.t(Text::You)).color(MUTED));
-                                return;
+                            avatar(ui, &self.emoji, &self.settings.profile(), 32.0);
+                            ui.add(
+                                egui::Label::new(RichText::new(&self.settings.name).strong())
+                                    .truncate(),
+                            );
+                        });
+                    });
+                });
+        }
+        if roster {
+            egui::Panel::right("room-members")
+                .exact_size(209.0)
+                .resizable(false)
+                .frame(Frame::new().fill(PANEL).inner_margin(Margin::same(13)))
+                .show(ui, |ui| self.members(ui, &state));
+        }
+        egui::Panel::top("room-header")
+            .frame(
+                Frame::new()
+                    .fill(BACKGROUND)
+                    .inner_margin(Margin::symmetric(16, 11)),
+            )
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let channel = match self.room_tab {
+                        RoomTab::Chat => format!("#  {}", self.t(Text::Chat)),
+                        RoomTab::Voice => self.t(Text::VoiceChannel).to_owned(),
+                    };
+                    let heading = ui.label(RichText::new(channel).size(19.0).strong());
+                    if self.room_tab == RoomTab::Chat {
+                        heading.on_hover_text(self.t(Text::ChatHistory));
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if let Some(link) = state
+                            .link
+                            .as_ref()
+                            .filter(|_| !state.signaling_lost && state.error.is_none())
+                            && ui
+                                .button(self.t(if self.copied {
+                                    Text::Copied
+                                } else {
+                                    Text::Copy
+                                }))
+                                .clicked()
+                        {
+                            ui.ctx().copy_text(link.clone());
+                            self.copied = true;
+                        }
+                        if !roster {
+                            ui.menu_button(self.t(Text::Members), |ui| {
+                                ui.set_width(178.0);
+                                self.members(ui, &state);
+                            });
+                        }
+                    });
+                });
+                if !sidebar {
+                    ui.horizontal(|ui| self.channels(ui, false));
+                }
+                if let Some(error) = state.error.as_ref().or(self.error.as_ref()) {
+                    ui.colored_label(WARNING, error);
+                } else if state.signaling_lost {
+                    ui.colored_label(WARNING, self.t(Text::Lost));
+                }
+            });
+        let mut leave = false;
+        egui::Panel::bottom("room-controls")
+            .resizable(false)
+            .frame(
+                Frame::new()
+                    .fill(RAIL)
+                    .inner_margin(Margin::symmetric(13, 9)),
+            )
+            .show(ui, |ui| {
+                leave = self.call_controls(ui, &state, status);
+            });
+        if leave {
+            self.clear_media();
+            self.room_invite = None;
+            self.rejoining = None;
+            self.chat = Chat::default();
+            self.call = None;
+            self.go_back();
+            return;
+        }
+        egui::CentralPanel::default()
+            .frame(Frame::new().fill(BACKGROUND))
+            .show(ui, |ui| match self.room_tab {
+                RoomTab::Chat => {
+                    let call = self.call.as_ref().unwrap();
+                    self.chat.show(
+                        ui,
+                        &call.control,
+                        &state,
+                        &self.emoji,
+                        self.settings.language,
+                        &self.runtime,
+                    );
+                }
+                RoomTab::Voice => {
+                    egui::ScrollArea::vertical()
+                        .id_salt("room-voice")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            Frame::new().inner_margin(16).show(ui, |ui| {
+                                self.room_media(ui, &state);
+                                self.diagnostics(ui, &state);
+                            });
+                        });
+                }
+            });
+    }
+
+    fn rail(&mut self, ui: &mut Ui) {
+        egui::Panel::left("bunker-rail")
+            .exact_size(58.0)
+            .resizable(false)
+            .show_separator_line(false)
+            .frame(Frame::new().fill(RAIL).inner_margin(Margin::same(9)))
+            .show(ui, |ui| {
+                ui.vertical_centered(|ui| {
+                    Frame::new().fill(ACCENT).corner_radius(12).show(ui, |ui| {
+                        let (rect, _) =
+                            ui.allocate_exact_size(Vec2::splat(35.0), egui::Sense::hover());
+                        ui.painter().text(
+                            rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            "B",
+                            egui::FontId::proportional(21.0),
+                            RAIL,
+                        );
+                    });
+                    ui.add_space(10.0);
+                    if settings_button(ui, self.t(Text::Settings)).clicked() {
+                        self.edit_settings(ui.ctx());
+                    }
+                });
+            });
+    }
+
+    fn channels(&mut self, ui: &mut Ui, stack: bool) {
+        for (tab, text, prefix) in [
+            (RoomTab::Chat, Text::Chat, "#"),
+            (RoomTab::Voice, Text::VoiceChannel, "~"),
+        ] {
+            let selected = self.room_tab == tab;
+            let name = format!("{prefix}  {}", self.t(text));
+            let mut button =
+                Button::new(RichText::new(name).color(if selected { ACCENT } else { MUTED }))
+                    .selected(selected);
+            if stack {
+                button = button.min_size(Vec2::new(ui.available_width(), 33.0));
+            }
+            if ui.add(button).clicked() {
+                self.room_tab = tab;
+                if tab == RoomTab::Chat {
+                    self.expanded_video = false;
+                }
+            }
+        }
+    }
+
+    fn members(&self, ui: &mut Ui, state: &Status) {
+        let Some(call) = self.call.as_ref() else {
+            return;
+        };
+        let levels = call.levels.borrow().clone();
+        ui.label(
+            RichText::new(format!(
+                "{}  {}/{}",
+                self.t(Text::Members),
+                state.members.len(),
+                ROOM_CAPACITY
+            ))
+            .small()
+            .color(MUTED)
+            .strong(),
+        );
+        ui.add_space(8.0);
+        for member in &state.members {
+            ui.push_id(member.id, |ui| {
+                ui.horizontal(|ui| {
+                    avatar(ui, &self.emoji, &member.profile, 29.0);
+                    let own = state.own_id == Some(member.id);
+                    let label_width = ui.available_width() - if own { 0.0 } else { 42.0 };
+                    ui.allocate_ui(Vec2::new(label_width, 32.0), |ui| {
+                        ui.set_width(label_width);
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        let speaking = levels.speaking.contains(&member.id);
+                        let text = if own {
+                            Text::You
+                        } else if speaking {
+                            Text::Speaking
+                        } else if let Some(route) = state.routes.get(&member.id) {
+                            match route {
+                                Route::Direct => Text::RouteDirect,
+                                Route::Relayed => Text::RouteRelay,
+                                Route::Unknown => Text::RouteUnknown,
                             }
-                            if levels.speaking.contains(&member.id) {
-                                ui.label(RichText::new(self.t(Text::Speaking)).color(ACCENT));
-                            }
-                            if let Some(route) = state.routes.get(&member.id) {
-                                ui.label(
-                                    RichText::new(self.t(match route {
-                                        Route::Direct => Text::RouteDirect,
-                                        Route::Relayed => Text::RouteRelay,
-                                        Route::Unknown => Text::RouteUnknown,
-                                    }))
-                                    .color(MUTED),
-                                );
-                            } else if state.failed.contains(&member.id) {
-                                ui.colored_label(WARNING, self.t(Text::PeerFailed));
-                            }
-                            ui.menu_button(self.t(Text::PeerGain), |ui| {
+                        } else if state.failed.contains(&member.id) {
+                            Text::PeerFailed
+                        } else {
+                            Text::ConnectingMedia
+                        };
+                        ui.add(
+                            egui::Label::new(RichText::new(&member.profile.name).strong())
+                                .truncate(),
+                        );
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(self.t(text)).small().color(if speaking {
+                                    ACCENT
+                                } else {
+                                    MUTED
+                                }),
+                            )
+                            .truncate(),
+                        );
+                    });
+                    if !own {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.menu_button("...", |ui| {
                                 let mut gains = call.gains.lock().unwrap();
                                 let volume = gains.entry(member.id).or_default();
+                                ui.label(self.t(Text::PeerGain));
                                 ui.add(
                                     egui::Slider::new(&mut volume.gain, 0.0..=2.0)
                                         .fixed_decimals(2),
@@ -733,12 +1005,183 @@ impl Bunker {
                                 {
                                     volume.system_muted = !volume.system_muted;
                                 }
-                            });
+                            })
+                            .response
+                            .on_hover_text(self.t(Text::PeerGain));
                         });
-                    });
-                }
+                    }
+                });
             });
         }
+    }
+
+    fn call_controls(&mut self, ui: &mut Ui, state: &Status, status: Text) -> bool {
+        let call = self.call.as_ref().unwrap();
+        let controls = call.controls.clone();
+        let network = call.control.clone();
+        let local = call.local_audio();
+        let sharing = self.share.as_ref().is_some_and(|share| {
+            matches!(
+                *share.state.borrow(),
+                ShareState::Requesting | ShareState::Active
+            )
+        });
+        let enabled = state.own_id.is_some()
+            && self.rejoining.is_none()
+            && state.error.is_none()
+            && !call.is_closed();
+        let can_rejoin = self.room_invite.is_some()
+            && self.rejoining.is_none()
+            && (state.own_id.is_some() || state.error.is_some());
+        let color = if state.error.is_some() || state.signaling_lost {
+            WARNING
+        } else {
+            ACCENT
+        };
+        ui.vertical_centered(|ui| {
+            ui.label(RichText::new(self.t(status)).color(color).small().strong());
+        });
+
+        let labels = [
+            Text::CallMic,
+            Text::CallPlayback,
+            Text::CallShare,
+            Text::CallShareSound,
+            Text::Reconnect,
+            Text::Leave,
+        ]
+        .map(|text| self.t(text));
+        let row_width = labels
+            .iter()
+            .map(|label| call_ui::action_width(ui, label))
+            .sum::<f32>()
+            + ui.spacing().item_spacing.x * (labels.len() - 1) as f32;
+        let inset = ((ui.available_width() - row_width) / 2.0).max(0.0);
+        let mut leave = false;
+        ui.horizontal_wrapped(|ui| {
+            if inset > 0.0 {
+                ui.add_space((inset - ui.spacing().item_spacing.x).max(0.0));
+            }
+            let mic_hint = self.t(if local.muted {
+                Text::Unmute
+            } else {
+                Text::Mute
+            });
+            if call_ui::action(ui, Icon::Mic, labels[0], mic_hint, enabled, local.muted).clicked() {
+                controls.muted.store(!local.muted, Relaxed);
+            }
+            let playback_hint = self.t(if local.deafened {
+                Text::Undeafen
+            } else {
+                Text::Deafen
+            });
+            if call_ui::action(
+                ui,
+                Icon::Speaker,
+                labels[1],
+                playback_hint,
+                enabled,
+                local.deafened,
+            )
+            .clicked()
+            {
+                controls.deafened.store(!local.deafened, Relaxed);
+            }
+            let share_hint = self.t(if sharing {
+                Text::StopShare
+            } else {
+                Text::Share
+            });
+            let share_enabled = sharing || enabled && !state.signaling_lost;
+            if call_ui::action(
+                ui,
+                Icon::Screen,
+                labels[2],
+                share_hint,
+                share_enabled,
+                sharing,
+            )
+            .clicked()
+            {
+                if sharing {
+                    self.share = None;
+                } else {
+                    let ctx = ui.ctx().clone();
+                    self.error = None;
+                    match video::start(
+                        &self.runtime,
+                        video::ShareConfig::from(&self.settings),
+                        network,
+                        move || ctx.request_repaint(),
+                    ) {
+                        Ok(share) => {
+                            self.share = Some(share);
+                            self.room_tab = RoomTab::Voice;
+                        }
+                        Err(error) => self.error = Some(error.to_string()),
+                    }
+                }
+            }
+
+            let sound = call_ui::action(
+                ui,
+                Icon::ScreenSound,
+                labels[3],
+                self.t(Text::ShareAudio),
+                enabled,
+                self.settings.share_audio_output.is_some(),
+            );
+            if sound.clicked() {
+                self.scan_devices(ui.ctx());
+            }
+            egui::Popup::menu(&sound).show(|ui| self.share_sound_menu(ui));
+            if call_ui::action(ui, Icon::Reconnect, labels[4], labels[4], can_rejoin, false)
+                .clicked()
+            {
+                self.reconnect();
+            }
+            leave = call_ui::action(ui, Icon::Leave, labels[5], labels[5], true, false).clicked();
+        });
+        leave
+    }
+
+    fn share_sound_menu(&mut self, ui: &mut Ui) {
+        let call_output = self
+            .settings
+            .audio
+            .output
+            .as_deref()
+            .and_then(bunker_audio::explicit_output_id);
+        let mut selected = self.settings.share_audio_output.clone();
+        ui.selectable_value(&mut selected, None, self.t(Text::NoShareAudio));
+        if let Some(call_output) = call_output {
+            for device in &self.devices.1 {
+                if bunker_audio::explicit_output_id(&device.id).is_some_and(|id| id != call_output)
+                {
+                    ui.selectable_value(&mut selected, Some(device.id.clone()), &device.label);
+                }
+            }
+        } else {
+            ui.label(self.t(Text::ChoosePlayback));
+            if ui.button(self.t(Text::Settings)).clicked() {
+                self.edit_settings(ui.ctx());
+                ui.close();
+                return;
+            }
+        }
+        if self.device_scan.is_some() {
+            ui.spinner();
+        }
+        if selected != self.settings.share_audio_output {
+            let mut settings = self.settings.clone();
+            settings.share_audio_output = selected;
+            if self.keep_settings(settings) {
+                ui.close();
+            }
+        }
+    }
+
+    fn diagnostics(&self, ui: &mut Ui, state: &Status) {
         if state.members.len() > 1 {
             ui.collapsing(self.t(Text::Diagnostics), |ui| {
                 for member in state
@@ -788,29 +1231,33 @@ impl Bunker {
                 }
             });
         }
-        if state.error.is_some() {
-            self.share = None;
+    }
+
+    fn room_media(&mut self, ui: &mut Ui, state: &Status) {
+        if let Some(id) = self.watching {
+            self.screen_player(ui, state, id, false);
+            ui.add_space(12.0);
         }
-        let stop_share = self.t(Text::StopShare);
-        let share_label = self.t(Text::Share);
+        self.call_stage(ui, state);
+        let call = self.call.as_ref().unwrap();
+        let levels = call.levels.borrow().clone();
         ui.horizontal_wrapped(|ui| {
-            if self.share.is_some() {
-                if ui.button(stop_share).clicked() {
-                    self.share = None;
-                }
-            } else if ui.button(share_label).clicked() {
-                let ctx = ui.ctx().clone();
-                match video::start(
-                    &self.runtime,
-                    video::ShareConfig::from(&self.settings),
-                    call.control.clone(),
-                    move || ctx.request_repaint(),
-                ) {
-                    Ok(share) => self.share = Some(share),
-                    Err(error) => self.error = Some(error.to_string()),
-                }
+            if let Some(error) = &levels.input_error {
+                ui.colored_label(WARNING, format!("{} · {error}", self.t(Text::Microphone)));
+            } else if !call.controls.muted.load(Relaxed) {
+                ui.add(
+                    egui::ProgressBar::new(f32::from(levels.input_percent) / 100.0)
+                        .desired_width(160.0)
+                        .text(self.t(Text::InputSignal)),
+                );
+            }
+            if self.settings.audio.mode == VoiceMode::PushToTalk {
+                ui.label(RichText::new(self.t(Text::HoldV)).color(MUTED));
             }
         });
+        if let Some(error) = &levels.output_error {
+            ui.colored_label(WARNING, format!("{} · {error}", self.t(Text::Playback)));
+        }
         if let Some(share) = &self.share {
             match share.state.borrow().clone() {
                 ShareState::Requesting => {
@@ -820,7 +1267,7 @@ impl Bunker {
                     ui.colored_label(WARNING, error);
                 }
                 ShareState::Active => {
-                    if call.state.borrow().watchers.is_empty() {
+                    if state.watchers.is_empty() {
                         ui.label(RichText::new(self.t(Text::NoViewers)).color(MUTED));
                     }
                     if self.settings.share_audio_output.is_none() {
@@ -833,159 +1280,261 @@ impl Bunker {
                 ui.colored_label(WARNING, error);
             }
         }
-        let sharing: Vec<u64> = state
-            .sharing
-            .iter()
-            .copied()
-            .filter(|id| state.own_id != Some(*id))
-            .collect();
-        if let Some(id) = self.watching
-            && !state.sharing.contains(&id)
-        {
-            call.control.watch(id, false);
-            self.watching = None;
-        }
-        if !sharing.is_empty() {
-            let watch_label = self.t(Text::Watch);
-            let stop_watch = self.t(Text::StopWatch);
-            ui.horizontal_wrapped(|ui| {
-                for id in &sharing {
-                    let name = state
-                        .members
-                        .iter()
-                        .find(|member| member.id == *id)
-                        .map(|member| member.profile.name.clone())
-                        .unwrap_or_default();
-                    let active = self.watching == Some(*id);
-                    let label =
-                        format!("{name}: {}", if active { stop_watch } else { watch_label });
-                    if ui.button(label).clicked() {
-                        if active {
-                            call.control.watch(*id, false);
-                            self.watching = None;
+    }
+
+    fn call_stage(&mut self, ui: &mut Ui, state: &Status) {
+        let call = self.call.as_ref().unwrap();
+        let levels = call.levels.borrow().clone();
+        let muted = call.controls.muted.load(Relaxed);
+        let mut members = state.members.iter().collect::<Vec<_>>();
+        members.sort_by_key(|member| state.own_id != Some(member.id));
+        let mut selected = self.watching;
+        let compact = selected.is_some();
+        let width = ui.available_width();
+        let columns = ((width / 154.0) as usize)
+            .clamp(1, 3)
+            .min(members.len().max(1));
+        let gap = ui.spacing().item_spacing.x;
+        let tile_width = ((width - gap * (columns - 1) as f32) / columns as f32).min(248.0);
+        for row in members.chunks(columns) {
+            let row_width =
+                row.len() as f32 * tile_width + row.len().saturating_sub(1) as f32 * gap;
+            ui.horizontal_top(|ui| {
+                ui.add_space(((width - row_width) / 2.0).max(0.0));
+                for member in row {
+                    ui.push_id(member.id, |ui| {
+                        let own = state.own_id == Some(member.id);
+                        let speaking = if own {
+                            !muted && levels.own_speaking
                         } else {
-                            if let Some(old) = self.watching {
-                                call.control.watch(old, false);
-                            }
-                            call.control.watch(*id, true);
-                            self.watching = Some(*id);
-                        }
-                    }
+                            levels.speaking.contains(&member.id)
+                        };
+                        let active = state.sharing.contains(&member.id) && !own;
+                        let viewing = self.watching == Some(member.id);
+                        let caption = if speaking {
+                            Text::Speaking
+                        } else if own {
+                            if muted { Text::MicMuted } else { Text::You }
+                        } else if state.failed.contains(&member.id) {
+                            Text::PeerFailed
+                        } else if state.routes.contains_key(&member.id) {
+                            Text::Connected
+                        } else {
+                            Text::ConnectingMedia
+                        };
+                        Frame::new()
+                            .fill(if speaking { SELECTED } else { PANEL })
+                            .stroke(Stroke::new(
+                                1.0,
+                                if speaking {
+                                    ACCENT.gamma_multiply(0.55)
+                                } else {
+                                    BORDER
+                                },
+                            ))
+                            .corner_radius(13)
+                            .inner_margin(10)
+                            .show(ui, |ui| {
+                                let inner_width = (tile_width - 22.0).max(0.0);
+                                ui.set_width(inner_width);
+                                let height = if compact { 112.0 } else { 142.0 };
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(inner_width, height),
+                                    Layout::top_down(Align::Center),
+                                    |ui| {
+                                        ui.set_min_height(height);
+                                        ui.spacing_mut().item_spacing.y = 5.0;
+                                        ui.add_space(4.0);
+                                        let diameter = if compact { 46.0 } else { 68.0 };
+                                        let rect =
+                                            avatar(ui, &self.emoji, &member.profile, diameter);
+                                        ui.painter().circle_stroke(
+                                            rect.center(),
+                                            diameter / 2.0 + 3.0,
+                                            Stroke::new(
+                                                if speaking { 3.0 } else { 1.0 },
+                                                if speaking { ACCENT } else { BORDER },
+                                            ),
+                                        );
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&member.profile.name).strong(),
+                                            )
+                                            .truncate(),
+                                        )
+                                        .on_hover_text(&member.profile.name);
+                                        if active {
+                                            if ui
+                                                .button(self.t(if viewing {
+                                                    Text::StopWatch
+                                                } else {
+                                                    Text::Watch
+                                                }))
+                                                .clicked()
+                                            {
+                                                selected = (!viewing).then_some(member.id);
+                                            }
+                                        } else {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(self.t(caption)).small().color(
+                                                        if speaking { ACCENT } else { MUTED },
+                                                    ),
+                                                )
+                                                .truncate(),
+                                            );
+                                        }
+                                    },
+                                );
+                            });
+                    });
                 }
             });
         }
-        self.video_textures
-            .retain(|id, _| self.watching == Some(*id));
-        if let Some(id) = self.watching {
-            let frame = call.video.lock().unwrap().get(&id).cloned();
-            if let Some(frame) = frame {
-                let image = || {
-                    egui::ColorImage::from_rgba_unmultiplied(
-                        [frame.width as usize, frame.height as usize],
-                        &frame.data,
-                    )
-                };
-                let (texture, displayed) = self.video_textures.entry(id).or_insert_with(|| {
-                    (
-                        ui.ctx().load_texture(
-                            format!("video-{id}"),
-                            image(),
-                            egui::TextureOptions::LINEAR,
-                        ),
-                        frame.clone(),
-                    )
-                });
-                if !Arc::ptr_eq(displayed, &frame) {
-                    texture.set(image(), egui::TextureOptions::LINEAR);
-                    *displayed = frame.clone();
+        if self.watching != selected {
+            if let Some(old) = self.watching {
+                call.control.watch(old, false);
+            }
+            if let Some(next) = selected {
+                call.control.watch(next, true);
+            }
+            self.watching = selected;
+            self.video_textures.clear();
+        }
+    }
+
+    fn screen_player(&mut self, ui: &mut Ui, state: &Status, id: u64, expanded: bool) {
+        let call = self.call.as_ref().unwrap();
+        let stats = call.video_stats.lock().unwrap().get(&id).copied();
+        let mut toggle_expand = false;
+        let mut show_controls = |ui: &mut Ui| {
+            ui.horizontal_wrapped(|ui| {
+                if let Some(member) = state.members.iter().find(|member| member.id == id) {
+                    ui.label(RichText::new(&member.profile.name).strong());
                 }
-                let aspect = frame.width as f32 / frame.height.max(1) as f32;
-                let mut width = ui.available_width().min(640.0);
-                let mut height = width / aspect;
-                if height > 360.0 {
-                    height = 360.0;
-                    width = height * aspect;
-                }
-                ui.add(egui::Image::from_texture((
-                    texture.id(),
-                    Vec2::new(width, height),
-                )));
-                if let Some(stats) = call.video_stats.lock().unwrap().get(&id) {
+                if let Some(stats) = stats {
                     let stale = stats
                         .last
                         .is_some_and(|last| last.elapsed() > Duration::from_secs(3));
+                    ui.ctx().request_repaint_after(Duration::from_secs(1));
                     if stale {
                         ui.colored_label(WARNING, self.t(Text::StalledVideo));
                     } else {
-                        ui.ctx().request_repaint_after(Duration::from_secs(1));
+                        let unit = if self.settings.language == Language::Russian {
+                            "Мбит/с"
+                        } else {
+                            "Mbps"
+                        };
+                        ui.label(
+                            RichText::new(format!(
+                                "{}×{} · {:.0} fps · {:.1} {unit}",
+                                stats.width,
+                                stats.height,
+                                stats.fps,
+                                stats.kbps / 1000.0
+                            ))
+                            .color(MUTED)
+                            .small(),
+                        );
                     }
-                    let unit = if self.settings.language == Language::Russian {
-                        "Мбит/с"
+                }
+                let mut gains = call.gains.lock().unwrap();
+                let volume = gains.entry(id).or_default();
+                if ui
+                    .button(self.t(if volume.system_muted {
+                        Text::SystemUnmute
                     } else {
-                        "Mbps"
-                    };
-                    ui.label(
-                        RichText::new(format!(
-                            "{}×{} · {:.0} fps · {:.1} {unit}",
-                            stats.width,
-                            stats.height,
-                            if stale { 0.0 } else { stats.fps },
-                            if stale { 0.0 } else { stats.kbps / 1000.0 }
-                        ))
-                        .color(MUTED)
-                        .small(),
-                    );
-                }
-                if ui.button(self.t(Text::Fullscreen)).clicked() {
-                    self.fullscreen = true;
-                }
-            } else {
-                ui.label(RichText::new(self.t(Text::WaitingVideo)).color(MUTED));
-            }
-        }
-        ui.add_space(12.0);
-        ui.separator();
-        let mut leave = false;
-        ui.horizontal_wrapped(|ui| {
-            let mute = call.controls.muted.load(Relaxed);
-            let deafen = call.controls.deafened.load(Relaxed);
-            ui.add_enabled_ui(state.error.is_none(), |ui| {
-                if ui
-                    .button(self.t(if mute { Text::Unmute } else { Text::Mute }))
+                        Text::SystemMute
+                    }))
                     .clicked()
                 {
-                    call.controls.muted.store(!mute, Relaxed);
+                    volume.system_muted = !volume.system_muted;
                 }
-                if ui
-                    .button(self.t(if deafen { Text::Undeafen } else { Text::Deafen }))
-                    .clicked()
-                {
-                    call.controls.deafened.store(!deafen, Relaxed);
-                }
+                toggle_expand = ui
+                    .button(self.t(if expanded {
+                        Text::ExitFullscreen
+                    } else {
+                        Text::Fullscreen
+                    }))
+                    .clicked();
             });
-            leave = ui
-                .button(RichText::new(self.t(Text::Leave)).color(WARNING))
-                .clicked();
+        };
+        if expanded {
+            egui::Panel::bottom("expanded-screen-controls")
+                .resizable(false)
+                .frame(
+                    Frame::new()
+                        .fill(PANEL)
+                        .inner_margin(Margin::symmetric(14, 8)),
+                )
+                .show(ui, show_controls);
+        } else {
+            show_controls(ui);
+        }
+        let max_height = if expanded {
+            ui.available_height()
+        } else {
+            ui.ctx().viewport_rect().height() * 0.52
+        };
+        let available = Vec2::new(ui.available_width(), max_height).max(Vec2::splat(1.0));
+        let frame = call.video.lock().unwrap().get(&id).cloned();
+        let Some(frame) = frame else {
+            ui.label(RichText::new(self.t(Text::WaitingVideo)).color(MUTED));
+            if toggle_expand {
+                self.expanded_video = !expanded;
+            }
+            return;
+        };
+        let image = || {
+            egui::ColorImage::from_rgba_unmultiplied(
+                [frame.width as usize, frame.height as usize],
+                &frame.data,
+            )
+        };
+        let (texture, displayed) = self.video_textures.entry(id).or_insert_with(|| {
+            (
+                ui.ctx()
+                    .load_texture(format!("video-{id}"), image(), egui::TextureOptions::LINEAR),
+                frame.clone(),
+            )
         });
-        if leave {
-            self.share = None;
-            self.watching = None;
-            self.fullscreen = false;
-            self.video_textures.clear();
-            self.call = None;
-            self.go_back();
+        if !Arc::ptr_eq(displayed, &frame) {
+            texture.set(image(), egui::TextureOptions::LINEAR);
+            *displayed = frame.clone();
+        }
+        let original = Vec2::new(frame.width as f32, frame.height as f32);
+        let scale = (available.x / original.x).min(available.y / original.y);
+        let drawn = original * scale;
+        let stage = if expanded {
+            available
+        } else {
+            Vec2::new(available.x, drawn.y)
+        };
+        let (rect, response) = ui.allocate_exact_size(stage, egui::Sense::click());
+        ui.painter()
+            .rect_filled(rect, if expanded { 0 } else { 9 }, RAIL);
+        let fit = egui::Rect::from_center_size(rect.center(), drawn);
+        egui::Image::from_texture((texture.id(), drawn))
+            .corner_radius(if expanded { 0 } else { 8 })
+            .paint_at(ui, fit);
+        if response.double_clicked() || toggle_expand {
+            self.expanded_video = !expanded;
         }
     }
 }
 
 impl eframe::App for Bunker {
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        self.poll_devices();
+        self.poll_reconnect(ctx);
         if let Some(call) = &self.call {
-            let held = ctx.input(|input| {
-                input.focused
-                    && input.viewport().minimized != Some(true)
-                    && input.key_down(egui::Key::V)
-            });
+            let typing = ctx.memory(|memory| memory.has_focus(chat::composer_id()));
+            let held = !typing
+                && ctx.input(|input| {
+                    input.focused
+                        && input.viewport().minimized != Some(true)
+                        && input.key_down(egui::Key::V)
+                });
             call.controls.ptt.store(held, Relaxed);
         }
     }
@@ -997,85 +1546,40 @@ impl eframe::App for Bunker {
         {
             self.go_back();
         }
-        egui::CentralPanel::default()
-            .frame(Frame::new().fill(BACKGROUND).inner_margin(Margin::same(24)))
-            .show(ui, |ui| {
-                self.header(ui);
-                egui::ScrollArea::vertical()
-                    .id_salt(self.page)
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        ui.set_max_width(670.0);
-                        ui.add_space(12.0);
-                        match self.page {
-                            Page::Home => self.home(ui),
-                            Page::Profile => self.profile(ui),
-                            Page::Modes => self.modes(ui),
-                            Page::Settings => self.settings(ui),
-                            Page::Room => self.room(ui),
-                        }
-                        if let Some(error) = &self.error {
-                            ui.colored_label(WARNING, error);
-                        }
-                        ui.add_space(12.0);
-                        ui.label(
-                            RichText::new(format!("Bunker {}", env!("CARGO_PKG_VERSION")))
-                                .color(MUTED)
-                                .small(),
-                        );
-                    });
-            });
-        if self.fullscreen
-            && let Some(id) = self.watching
-            && let Some(texture) = self
-                .video_textures
-                .get(&id)
-                .map(|(texture, _)| texture.id())
-            && let Some((width, height)) = self.call.as_ref().and_then(|call| {
-                call.video
-                    .lock()
-                    .unwrap()
-                    .get(&id)
-                    .map(|frame| (frame.width, frame.height))
-            })
-        {
-            let mut close = false;
-            ui.ctx().show_viewport_immediate(
-                egui::ViewportId::from_hash_of("bunker-fullscreen"),
-                egui::ViewportBuilder::default()
-                    .with_title("Bunker — screen")
-                    .with_fullscreen(true),
-                |viewport_ui, _| {
-                    egui::CentralPanel::default()
-                        .frame(Frame::new().fill(BACKGROUND))
-                        .show(viewport_ui, |ui| {
-                            let size = ui.available_size();
-                            let aspect = width as f32 / height.max(1) as f32;
-                            let mut fit_w = size.x;
-                            let mut fit_h = fit_w / aspect;
-                            if fit_h > size.y {
-                                fit_h = size.y;
-                                fit_w = fit_h * aspect;
-                            }
-                            ui.centered_and_justified(|ui| {
-                                ui.add(egui::Image::from_texture((
-                                    texture,
-                                    Vec2::new(fit_w, fit_h),
-                                )));
-                            });
-                            if ui
-                                .button(Text::ExitFullscreen.get(self.settings.language))
-                                .clicked()
-                                || ui.input(|input| input.key_pressed(egui::Key::Escape))
-                            {
-                                close = true;
-                            }
-                        });
-                },
-            );
-            if close {
-                self.fullscreen = false;
+        if self.page == Page::Room {
+            self.room(ui);
+        } else {
+            if self.page == Page::Home {
+                self.rail(ui);
             }
+            egui::CentralPanel::default()
+                .frame(Frame::new().fill(BACKGROUND).inner_margin(Margin::same(24)))
+                .show(ui, |ui| {
+                    self.header(ui);
+                    egui::ScrollArea::vertical()
+                        .id_salt(self.page)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.set_max_width(670.0);
+                            ui.add_space(12.0);
+                            match self.page {
+                                Page::Home => self.home(ui),
+                                Page::Profile => self.profile(ui),
+                                Page::Modes => self.modes(ui),
+                                Page::Settings => self.settings(ui),
+                                Page::Room => {}
+                            }
+                            if let Some(error) = &self.error {
+                                ui.colored_label(WARNING, error);
+                            }
+                            ui.add_space(12.0);
+                            ui.label(
+                                RichText::new(format!("Bunker {}", env!("CARGO_PKG_VERSION")))
+                                    .color(MUTED)
+                                    .small(),
+                            );
+                        });
+                });
         }
     }
 }
@@ -1086,6 +1590,21 @@ fn heading(ui: &mut Ui, label: &str) {
 
 fn primary(ui: &mut Ui, label: &str) -> egui::Response {
     ui.add(Button::new(RichText::new(label).strong().color(BACKGROUND)).fill(ACCENT))
+}
+
+fn settings_button(ui: &mut Ui, label: &str) -> egui::Response {
+    let response = ui.add(Button::new("").min_size(Vec2::splat(33.0)));
+    let style = ui.style().interact(&response);
+    let center = response.rect.center();
+    let stroke = Stroke::new(1.4, style.fg_stroke.color);
+    ui.painter().circle_stroke(center, 5.8, stroke);
+    ui.painter().circle_stroke(center, 2.3, stroke);
+    for step in 0..8 {
+        let direction = Vec2::angled(step as f32 * std::f32::consts::FRAC_PI_4);
+        ui.painter()
+            .line_segment([center + direction * 5.8, center + direction * 8.0], stroke);
+    }
+    response.on_hover_text(label)
 }
 
 fn field(ui: &mut Ui, label: &str, value: &mut String, length: usize) -> egui::Response {
@@ -1131,7 +1650,12 @@ fn emoji_uv(index: usize) -> egui::Rect {
     egui::Rect::from_min_size(start, cell)
 }
 
-fn avatar(ui: &mut Ui, texture: &egui::TextureHandle, profile: &Profile, size: f32) {
+pub(crate) fn avatar(
+    ui: &mut Ui,
+    texture: &egui::TextureHandle,
+    profile: &Profile,
+    size: f32,
+) -> egui::Rect {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), egui::Sense::hover());
     ui.painter()
         .circle_filled(rect.center(), size / 2.0, Color32::from_rgb(43, 61, 77));
@@ -1157,6 +1681,7 @@ fn avatar(ui: &mut Ui, texture: &egui::TextureHandle, profile: &Profile, size: f
             ACCENT,
         );
     }
+    rect
 }
 
 fn device_picker(
