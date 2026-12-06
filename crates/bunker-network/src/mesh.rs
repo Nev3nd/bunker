@@ -103,25 +103,49 @@ async fn run(
 ) -> Result<()> {
     let deadline = tokio::time::sleep(Duration::from_secs(24));
     tokio::pin!(deadline);
+    let mut last_offer = None;
+    let mut last_answer = None;
     if offerer {
         let offer = peer.local(true).await?;
+        last_offer = Some(offer.clone());
         events.send(Event::Signal(peer.id, offer)).await?;
     }
     let mut negotiated = false;
     let mut diagnostics = tokio::time::interval(Duration::from_secs(3));
     diagnostics.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // Signaling messages can be lost (session reconnect, queue drop): keep
+    // re-sending the offer until the answer arrives, and re-answer offers.
+    let mut retry = tokio::time::interval(Duration::from_secs(3));
+    retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
             Some(description) = descriptions.recv() => {
-                if negotiated || matches!(description, Description::Offer(_)) == offerer {
-                    continue;
+                match description {
+                    Description::Offer(_) if offerer => continue,
+                    Description::Answer(_) if !offerer => continue,
+                    Description::Offer(_) => {
+                        if !negotiated {
+                            peer.remote(description).await?;
+                            let answer = peer.local(false).await?;
+                            last_answer = Some(answer.clone());
+                            events.send(Event::Signal(peer.id, answer)).await?;
+                            negotiated = true;
+                        } else if let Some(answer) = last_answer.clone() {
+                            events.send(Event::Signal(peer.id, answer)).await?;
+                        }
+                    }
+                    Description::Answer(_) => {
+                        if !negotiated {
+                            peer.remote(description).await?;
+                            negotiated = true;
+                        }
+                    }
                 }
-                peer.remote(description).await?;
-                if !offerer {
-                    let answer = peer.local(false).await?;
-                    events.send(Event::Signal(peer.id, answer)).await?;
+            }
+            _ = retry.tick(), if !negotiated => {
+                if let Some(offer) = last_offer.clone() {
+                    events.send(Event::Signal(peer.id, offer)).await?;
                 }
-                negotiated = true;
             }
             state = peer.states.changed() => {
                 state.context("WebRTC state closed")?;

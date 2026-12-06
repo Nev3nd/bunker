@@ -666,10 +666,14 @@ impl Bunker {
                             measured(stats.loss_percent, "%")
                         ));
                     }
+                    let sdp = state.sdp.get(&member.id).copied().unwrap_or_default();
                     ui.label(
-                        RichText::new(format!("ICE {}", stats.ice.connection))
-                            .color(MUTED)
-                            .small(),
+                        RichText::new(format!(
+                            "ICE {} · SDP sent {} recv {}",
+                            stats.ice.connection, sdp.sent, sdp.recv
+                        ))
+                        .color(MUTED)
+                        .small(),
                     );
                     for line in stats
                         .ice

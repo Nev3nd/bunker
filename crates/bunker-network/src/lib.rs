@@ -48,6 +48,12 @@ pub enum Route {
     Relayed,
 }
 
+#[derive(Clone, Copy, Default)]
+pub struct SdpCount {
+    pub sent: u32,
+    pub recv: u32,
+}
+
 #[derive(Clone, Default)]
 pub struct IceInfo {
     pub connection: String,
@@ -84,6 +90,7 @@ pub struct Status {
     pub routes: BTreeMap<u64, Route>,
     pub failed: BTreeSet<u64>,
     pub peer_errors: BTreeMap<u64, String>,
+    pub sdp: BTreeMap<u64, SdpCount>,
     pub stats: BTreeMap<u64, PeerStats>,
     /// Peers that announced an active screen share.
     pub sharing: BTreeSet<u64>,
@@ -181,6 +188,7 @@ impl Session {
                 status.routes.clear();
                 status.stats.clear();
                 status.peer_errors.clear();
+                status.sdp.clear();
                 status.sharing.clear();
                 status.watchers.clear();
                 status.error = result.err().map(|error| format!("{error:#}"));
@@ -272,6 +280,7 @@ impl<W: Fn()> Runner<W> {
                         }
                         Some(ServerMessage::Roster { members }) => self.roster(members, id.context("Unexpected roster")?, &transport)?,
                         Some(ServerMessage::Signal { from, description }) if description.valid_size() => {
+                            self.update(|status| { status.sdp.entry(from).or_default().recv += 1; });
                             if let Some(peer) = self.peers.get(&from) {
                                 let _ = peer.signal.try_send(description);
                             }
@@ -300,6 +309,7 @@ impl<W: Fn()> Runner<W> {
                         {
                             self.lose_signaling()?;
                         }
+                        self.update(|status| { status.sdp.entry(to).or_default().sent += 1; });
                     }
                     Event::Route(peer, route) if self.peers.contains_key(&peer) => self.update(|status| {
                         if let Some(route) = route { status.routes.insert(peer, route); }
@@ -375,6 +385,7 @@ impl<W: Fn()> Runner<W> {
             status.stats.retain(|id, _| ids.contains(id));
             status.failed.retain(|id| ids.contains(id));
             status.peer_errors.retain(|id, _| ids.contains(id));
+            status.sdp.retain(|id, _| ids.contains(id));
             status.sharing.retain(|id| ids.contains(id));
             status.watchers.retain(|id| ids.contains(id));
         });

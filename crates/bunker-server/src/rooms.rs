@@ -198,10 +198,24 @@ impl Membership {
     }
 
     fn signal(&self, to: u64, description: Description) {
+        let kind = match &description {
+            Description::Offer(_) => "offer",
+            Description::Answer(_) => "answer",
+        };
+        let len = match &description {
+            Description::Offer(sdp) | Description::Answer(sdp) => sdp.len(),
+        };
+        eprintln!(
+            "debug signal from={} to={to} kind={kind} len={len} valid={} order_ok={}",
+            self.id,
+            description.valid_size(),
+            matches!(&description, Description::Offer(_)) == (self.id < to)
+        );
         if to == self.id
             || !description.valid_size()
             || matches!(&description, Description::Offer(_)) != (self.id < to)
         {
+            eprintln!("debug signal dropped from={} to={to}", self.id);
             return;
         }
         let registry = self.rooms.registry.lock().unwrap();
@@ -210,10 +224,17 @@ impl Membership {
             .get(&self.token)
             .and_then(|room| room.members.get(&to))
         {
-            let _ = peer.outgoing.try_send(ServerMessage::Signal {
+            let sent = peer.outgoing.try_send(ServerMessage::Signal {
                 from: self.id,
                 description,
             });
+            eprintln!(
+                "debug signal forwarded from={} to={to} ok={}",
+                self.id,
+                sent.is_ok()
+            );
+        } else {
+            eprintln!("debug signal no target member from={} to={to}", self.id);
         }
     }
 }
