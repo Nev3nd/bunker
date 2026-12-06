@@ -12,6 +12,7 @@ use crate::{Packet, PeerStats, Route, VideoPacket, peer::Peer};
 #[derive(Clone)]
 pub struct Transport {
     pub loopback: bool,
+    pub relay_only: bool,
     pub stun: Option<String>,
     pub turn: Option<(String, String, String)>,
     pub audio: mpsc::Sender<Packet>,
@@ -50,15 +51,7 @@ impl Link {
         let stop = CancellationToken::new();
         let cancel = stop.clone();
         tokio::spawn(async move {
-            let init = Peer::new(
-                id,
-                transport.loopback,
-                transport.stun.as_deref(),
-                transport.turn.as_ref(),
-                transport.audio,
-                transport.video,
-                transport.system,
-            );
+            let init = Peer::new(id, &transport);
             let mut peer = match tokio::select! {
                 _ = cancel.cancelled() => return,
                 peer = init => peer,

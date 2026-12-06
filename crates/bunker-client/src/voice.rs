@@ -22,6 +22,7 @@ pub struct Levels {
     pub input_percent: u8,
     pub speaking: BTreeSet<u64>,
     pub backend: &'static str,
+    pub device_error: Option<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -163,7 +164,10 @@ async fn run(
     video: Arc<Mutex<BTreeMap<u64, Arc<bunker_media::RgbaFrame>>>>,
     video_stats: Arc<Mutex<BTreeMap<u64, VideoStats>>>,
 ) -> Result<()> {
-    let mut devices = Some(audio.open()?);
+    let (mut devices, mut device_error) = match audio.open() {
+        Ok(devices) => (Some(devices), None),
+        Err(error) => (None, Some(format!("{error:#}"))),
+    };
     if stop.is_cancelled() {
         return Ok(());
     }
@@ -178,7 +182,7 @@ async fn run(
     let mut meter = interval(Duration::from_millis(100));
     meter.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut microphone = 0.0_f32;
-    let mut reconnect = None;
+    let mut reconnect = devices.is_none().then(Instant::now);
     loop {
         tokio::select! {
             _ = stop.cancelled() => return Ok(()),
@@ -197,15 +201,21 @@ async fn run(
                 if failed { return Ok(()) }
             }
             _ = ticker.tick() => {
-                if audio.controls.device_error.swap(false, Relaxed) {
+                if let Some(error) = devices.as_mut().and_then(Devices::take_error) {
+                    device_error = Some(format!("{error:#}"));
                     devices = None;
-                    reconnect.get_or_insert_with(Instant::now);
+                    reconnect = Some(Instant::now());
+                    gate.reset();
                 }
                 if reconnect.is_some_and(|since| since.elapsed() >= Duration::from_secs(2)) {
                     reconnect = Some(Instant::now());
-                    if let Ok(reopened) = audio.open() {
-                        devices = Some(reopened);
-                        reconnect = None;
+                    match audio.open() {
+                        Ok(reopened) => {
+                            devices = Some(reopened);
+                            device_error = None;
+                            reconnect = None;
+                        }
+                        Err(error) => device_error = Some(format!("{error:#}")),
                     }
                 }
                 let mut pcm = devices.as_mut().map_or([0.0; FRAME], |device| next_frame(&mut device.capture));
@@ -322,7 +332,12 @@ async fn run(
                 let speaking = sources.iter().filter_map(|(&id, source)| {
                     source.last_spoken.filter(|time| time.elapsed() < Duration::from_millis(300)).map(|_| id)
                 }).collect();
-                let new = Levels { input_percent, speaking, backend: devices.as_ref().map_or("", |device| device.backend) };
+                let new = Levels {
+                    input_percent,
+                    speaking,
+                    backend: devices.as_ref().map_or("", |device| device.backend),
+                    device_error: device_error.clone(),
+                };
                 if *audio.levels.borrow() != new {
                     audio.levels.send_replace(new);
                     wake();
@@ -356,7 +371,7 @@ impl MicTest {
                 ) {
                     Ok(devices) => devices,
                     Err(error) => {
-                        let _ = updates.send_replace(Err(error.to_string()));
+                        let _ = updates.send_replace(Err(format!("{error:#}")));
                         wake();
                         return;
                     }
@@ -364,8 +379,8 @@ impl MicTest {
                 let mut frame = 0;
                 let mut peak = 0.0_f32;
                 while !stop.is_cancelled() {
-                    if controls.device_error.load(Relaxed) {
-                        let _ = updates.send_replace(Err("Audio device disconnected".into()));
+                    if let Some(error) = devices.take_error() {
+                        let _ = updates.send_replace(Err(format!("{error:#}")));
                         wake();
                         break;
                     }

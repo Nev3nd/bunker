@@ -50,7 +50,8 @@ fn main() -> Result<()> {
             .and_then(|value| value.into_string().ok())
             .context("Missing WSS URL")?;
         let ca = args.next().context("Missing trusted CA path")?;
-        return runtime.block_on(probe::video(&endpoint, ca.into()));
+        let relay_only = args.next().is_some_and(|arg| arg == "--relay");
+        return runtime.block_on(probe::video(&endpoint, ca.into(), relay_only));
     }
     if first == "--capture-probe" {
         let seconds = args

@@ -76,7 +76,9 @@ impl Encoder {
     }
 
     pub fn force_keyframe(&mut self) {
-        self.codec.force_intra_frame();
+        if self.width != 0 {
+            self.codec.force_intra_frame();
+        }
     }
 }
 
@@ -156,6 +158,17 @@ impl Decoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn forced_keyframe_can_be_decoded_by_a_new_viewer() -> Result<()> {
+        let mut encoder = Encoder::new(1_000_000, 30)?;
+        let bgra = vec![120; 64 * 64 * 4];
+        encoder.encode(&bgra, 64, 64)?;
+        encoder.force_keyframe();
+        let keyframe = encoder.encode(&bgra, 64, 64)?.unwrap();
+        assert!(Decoder::new()?.decode(&keyframe)?.is_some());
+        Ok(())
+    }
 
     #[test]
     fn h264_roundtrip_preserves_image() {

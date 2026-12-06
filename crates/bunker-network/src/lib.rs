@@ -40,6 +40,8 @@ pub struct Options {
     pub stun: Option<String>,
     /// turn:host:port with long-term credentials.
     pub turn: Option<(String, String, String)>,
+    /// Force a relay when verifying TURN independently of direct connectivity.
+    pub relay_only: bool,
     pub hello: ClientMessage,
 }
 
@@ -253,7 +255,8 @@ impl<W: Fn()> Runner<W> {
         };
         let (events, mut peer_events) = mpsc::channel(32);
         let transport = Transport {
-            loopback,
+            loopback: loopback && !options.relay_only,
+            relay_only: options.relay_only,
             stun: options.stun,
             turn: options.turn,
             audio: self.output.clone(),

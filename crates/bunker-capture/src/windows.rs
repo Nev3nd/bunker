@@ -82,7 +82,7 @@ impl GraphicsCaptureApiHandler for Handler {
         let _ = self.sender.try_send(Event::Frame(OutFrame {
             width,
             height,
-            stride: pitch as u32,
+            stride: row as u32,
             format: PixelFormat::Bgra,
             buffer: BufferKind::MemPtr,
             data: packed,
@@ -101,8 +101,8 @@ pub fn start(grant: Grant) -> Result<Capture> {
     let stop = Arc::new(AtomicBool::new(false));
     let settings = Settings::new(
         grant.monitor,
-        CursorCaptureSettings::WithCursor,
-        DrawBorderSettings::WithoutBorder,
+        CursorCaptureSettings::Default,
+        DrawBorderSettings::Default,
         SecondaryWindowSettings::Default,
         MinimumUpdateIntervalSettings::Default,
         DirtyRegionSettings::Default,
@@ -115,10 +115,18 @@ pub fn start(grant: Grant) -> Result<Capture> {
     let thread = std::thread::Builder::new()
         .name("bunker-capture".into())
         .spawn(move || {
-            while !thread_stop.load(Relaxed) {
+            while !thread_stop.load(Relaxed) && !control.is_finished() {
                 std::thread::sleep(Duration::from_millis(50));
             }
-            let _ = control.stop();
+            if thread_stop.load(Relaxed) {
+                let _ = control.stop();
+            } else {
+                let event = match control.wait() {
+                    Ok(()) => Event::Ended,
+                    Err(error) => Event::Error(format!("Screen capture interrupted: {error:?}")),
+                };
+                let _ = sender.try_send(event);
+            }
         })
         .context("Could not spawn the capture watcher")?;
     Ok(Capture::new(events, stop, thread))
@@ -144,6 +152,10 @@ pub fn start_system_audio() -> Result<SystemAudio> {
             let mut producer = producer;
             while !thread_stop.load(Relaxed) {
                 std::thread::sleep(Duration::from_millis(20));
+                if let Some(failure) = loopback.take_error() {
+                    *thread_error.lock().unwrap() = Some(failure.to_string());
+                    return;
+                }
                 while let Ok(sample) = loopback.capture.pop() {
                     if producer.push(sample).is_err() {
                         break;

@@ -253,6 +253,7 @@ impl Bunker {
             hello,
             trusted_ca: self.settings.trusted_ca.clone(),
             stun: self.settings.stun.clone(),
+            relay_only: false,
             turn: self.settings.turn.clone().map(|url| {
                 (
                     url,
@@ -575,8 +576,9 @@ impl Bunker {
                 egui::ProgressBar::new(f32::from(levels.input_percent) / 100.0)
                     .text(self.t(Text::InputSignal)),
             );
-        } else if !state.routes.is_empty() {
+        } else if let Some(error) = &levels.device_error {
             ui.colored_label(WARNING, self.t(Text::AudioRecovering));
+            ui.colored_label(WARNING, error);
         }
         if let Some(link) = state
             .link

@@ -6,7 +6,7 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use bunker_core::Description;
 use bytes::{Bytes, BytesMut};
-use rtc::rtp::{codec::h264::H264Packet, packetizer::Depacketizer};
+use rtc::rtp::{Packet as RtpPacket, codec::h264::H264Packet, packetizer::Depacketizer};
 use rtc::rtp_transceiver::rtp_sender::{
     RTCPFeedback, RTCRtpCodec, RTCRtpCodecParameters, RTCRtpCodingParameters,
     RTCRtpEncodingParameters, RtpCodecKind,
@@ -23,13 +23,13 @@ use webrtc::{
     peer_connection::{
         MediaEngine, PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler,
         RTCConfigurationBuilder, RTCIceCandidateType, RTCIceGatheringState, RTCIceServer,
-        RTCPeerConnectionState, RTCSessionDescription, Registry, StatsSelector,
-        configure_rtcp_reports,
+        RTCIceTransportPolicy, RTCPeerConnectionState, RTCSessionDescription, Registry,
+        StatsSelector, configure_rtcp_reports,
     },
     rtp_transceiver::RtpSender,
 };
 
-use crate::{Packet, PeerStats, Route, VideoPacket};
+use crate::{Packet, PeerStats, Route, VideoPacket, mesh::Transport};
 
 const OPUS: &str = "audio/opus";
 const H264: &str = "video/H264";
@@ -63,6 +63,59 @@ struct Events {
     received: mpsc::Sender<Packet>,
     video: mpsc::Sender<VideoPacket>,
     system: mpsc::Sender<Packet>,
+}
+
+#[derive(Default)]
+struct VideoAccessUnit {
+    depacketizer: H264Packet,
+    data: BytesMut,
+    timestamp: Option<u32>,
+    next_sequence: Option<u16>,
+    damaged: bool,
+}
+
+impl VideoAccessUnit {
+    fn push(&mut self, packet: RtpPacket) -> Option<Bytes> {
+        let header = packet.header;
+        if self.timestamp.is_some_and(|last| {
+            header.timestamp != last && header.timestamp.wrapping_sub(last) >= 1 << 31
+        }) || self
+            .next_sequence
+            .is_some_and(|expected| header.sequence_number.wrapping_sub(expected) >= 1 << 15)
+        {
+            return None;
+        }
+        let gap = self
+            .next_sequence
+            .is_some_and(|seq| seq != header.sequence_number);
+        self.next_sequence = Some(header.sequence_number.wrapping_add(1));
+        if self.timestamp != Some(header.timestamp) {
+            self.timestamp = Some(header.timestamp);
+            self.data.clear();
+            self.depacketizer = H264Packet::default();
+            self.damaged =
+                !self.depacketizer.is_partition_head(&packet.payload) || gap && !header.marker;
+        } else if gap {
+            self.damaged = true;
+        }
+        if self.damaged {
+            return None;
+        }
+        match self.depacketizer.depacketize(&packet.payload) {
+            Ok(nals) if self.data.len() + nals.len() <= MAX_ACCESS_UNIT => {
+                self.data.extend_from_slice(&nals);
+            }
+            _ => {
+                self.damaged = true;
+                return None;
+            }
+        }
+        if header.marker && !self.data.is_empty() {
+            self.damaged = true;
+            return Some(self.data.split().freeze());
+        }
+        None
+    }
 }
 
 #[async_trait::async_trait]
@@ -119,30 +172,14 @@ impl PeerConnectionEventHandler for Events {
             RtpCodecKind::Video => {
                 let output = self.video.clone();
                 tokio::spawn(async move {
-                    let mut depacketizer = H264Packet::default();
-                    let mut unit = BytesMut::new();
-                    let mut timestamp = None;
+                    let mut unit = VideoAccessUnit::default();
                     loop {
                         tokio::select! {
                             _ = output.closed() => break,
                             event = track.poll() => match event {
                                 Some(TrackRemoteEvent::OnRtpPacket(packet)) => {
-                                    let next = packet.header.timestamp;
-                                    if timestamp.is_some_and(|current| current != next) {
-                                        unit.clear();
-                                    }
-                                    timestamp = Some(next);
-                                    if let Ok(nals) = depacketizer.depacketize(&packet.payload) {
-                                        unit.extend_from_slice(&nals);
-                                    }
-                                    if unit.len() > MAX_ACCESS_UNIT {
-                                        unit.clear();
-                                        timestamp = None;
-                                        continue;
-                                    }
-                                    if packet.header.marker && !unit.is_empty() {
-                                        let _ = output.try_send(VideoPacket { peer, data: unit.split().freeze() });
-                                        timestamp = None;
+                                    if let Some(data) = unit.push(packet) {
+                                        let _ = output.try_send(VideoPacket { peer, data });
                                     }
                                 }
                                 Some(TrackRemoteEvent::OnEnded) | None => break,
@@ -158,15 +195,8 @@ impl PeerConnectionEventHandler for Events {
 }
 
 impl Peer {
-    pub async fn new(
-        id: u64,
-        loopback: bool,
-        stun: Option<&str>,
-        turn: Option<&(String, String, String)>,
-        received: mpsc::Sender<Packet>,
-        video: mpsc::Sender<VideoPacket>,
-        system: mpsc::Sender<Packet>,
-    ) -> Result<Self> {
+    pub async fn new(id: u64, transport: &Transport) -> Result<Self> {
+        let loopback = transport.loopback;
         let (gather_tx, gathered) = watch::channel(false);
         let (state_tx, states) = watch::channel(RTCPeerConnectionState::New);
         let mut media = MediaEngine::default();
@@ -220,7 +250,7 @@ impl Peer {
             RtpCodecKind::Video,
         )?;
         let mut ice = Vec::new();
-        if let Some(url) = stun {
+        if let Some(url) = &transport.stun {
             ensure!(
                 url.starts_with("stun:") && !loopback,
                 "STUN requires stun:host:port on a non-loopback connection"
@@ -230,7 +260,7 @@ impl Peer {
                 ..Default::default()
             });
         }
-        if let Some((url, user, pass)) = turn {
+        if let Some((url, user, pass)) = &transport.turn {
             ensure!(
                 url.starts_with("turn:") && !loopback,
                 "TURN requires turn:host:port on a non-loopback connection"
@@ -241,6 +271,12 @@ impl Peer {
                 credential: pass.clone(),
             });
         }
+        let ice_policy = if transport.relay_only {
+            ensure!(transport.turn.is_some(), "Relay-only mode requires TURN");
+            RTCIceTransportPolicy::Relay
+        } else {
+            RTCIceTransportPolicy::All
+        };
         let ssrc = getrandom::u32().map_err(|error| anyhow::anyhow!("{error}"))?;
         let track = Arc::new(TrackLocalStaticSample::new(
             Instant::now(),
@@ -302,15 +338,16 @@ impl Peer {
             .with_configuration(
                 RTCConfigurationBuilder::default()
                     .with_ice_servers(ice)
+                    .with_ice_transport_policy(ice_policy)
                     .build(),
             )
             .with_handler(Arc::new(Events {
                 id,
                 gathered: gather_tx,
                 state: state_tx,
-                received,
-                video,
-                system,
+                received: transport.audio.clone(),
+                video: transport.video.clone(),
+                system: transport.system.clone(),
             }))
             .build()
             .await?;
@@ -458,7 +495,7 @@ impl Peer {
             .await;
         let mut stats = PeerStats::default();
         let mut ice = crate::IceInfo {
-            connection: format!("{:?}", self.states.borrow()),
+            connection: format!("{:?}", *self.states.borrow()),
             ..Default::default()
         };
         for entry in report.iter() {
@@ -489,6 +526,20 @@ impl Peer {
                 }
                 _ => {}
             }
+        }
+        // The stats report can omit candidates received through the remote SDP.
+        if let Ok(Some(transport)) = self.sender.transport().await
+            && let Ok(candidates) = transport.ice_transport().get_remote_candidates().await
+        {
+            ice.remote = candidates
+                .into_iter()
+                .map(|candidate| {
+                    format!(
+                        "{:?} {}:{} {:?}",
+                        candidate.typ, candidate.address, candidate.port, candidate.protocol
+                    )
+                })
+                .collect();
         }
         stats.ice = ice;
         if let Some(transport) = report.transport()
@@ -550,5 +601,46 @@ impl Peer {
                 .await?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rtc::rtp::Header;
+
+    fn fragment(seq: u16, ts: u32, marker: bool, payload: &'static [u8]) -> RtpPacket {
+        RtpPacket {
+            header: Header {
+                sequence_number: seq,
+                timestamp: ts,
+                marker,
+                ..Default::default()
+            },
+            payload: Bytes::from_static(payload),
+        }
+    }
+
+    #[test]
+    fn damaged_h264_unit_is_dropped_and_next_keyframe_recovers() {
+        let mut unit = VideoAccessUnit::default();
+        assert!(
+            unit.push(fragment(65533, 100, false, &[0x7c, 0x85, 1]))
+                .is_none()
+        );
+        assert!(
+            unit.push(fragment(65535, 100, true, &[0x7c, 0x45, 3]))
+                .is_none()
+        );
+        assert!(
+            unit.push(fragment(65534, 100, false, &[0x7c, 0x05, 2]))
+                .is_none()
+        );
+        assert!(
+            unit.push(fragment(0, 200, false, &[0x7c, 0x85, 4]))
+                .is_none()
+        );
+        let data = unit.push(fragment(1, 200, true, &[0x7c, 0x45, 5])).unwrap();
+        assert_eq!(&data[..], &[0, 0, 0, 1, 0x65, 4, 5]);
     }
 }

@@ -46,6 +46,7 @@ pub async fn direct(endpoint: &str, ca: PathBuf, device_audio: bool) -> Result<(
             trusted_ca,
             stun: None,
             turn: None,
+            relay_only: false,
             hello,
         })
     };
@@ -87,8 +88,8 @@ pub async fn direct(endpoint: &str, ca: PathBuf, device_audio: bool) -> Result<(
         )?,
         || {},
     );
-    wait_for_media(&mut a, 1).await?;
-    wait_for_media(&mut b, 1).await?;
+    wait_for_media(&mut a, 1, Route::Direct).await?;
+    wait_for_media(&mut b, 1, Route::Direct).await?;
     for session in [&a, &b] {
         let state = session.status.borrow();
         ensure!(state.members.len() == 2, "Unexpected roster");
@@ -217,7 +218,7 @@ pub async fn direct(endpoint: &str, ca: PathBuf, device_audio: bool) -> Result<(
         mesh.push(Session::spawn(join(profile(index))?, || {}));
     }
     for session in &mut mesh {
-        wait_for_media(session, ROOM_CAPACITY - 1).await?;
+        wait_for_media(session, ROOM_CAPACITY - 1, Route::Direct).await?;
     }
     let mut overflow = Session::spawn(join(profile(ROOM_CAPACITY))?, || {});
     let rejected = timeout(
@@ -314,7 +315,7 @@ fn phase(sample: usize, hz: f64) -> f64 {
     sample as f64 * hz * std::f64::consts::TAU / f64::from(RATE)
 }
 
-async fn wait_for_media(session: &mut Session, peers: usize) -> Result<()> {
+async fn wait_for_media(session: &mut Session, peers: usize, route: Route) -> Result<()> {
     let status = timeout(
         Duration::from_secs(32),
         session.status.wait_for(|status| {
@@ -325,9 +326,31 @@ async fn wait_for_media(session: &mut Session, peers: usize) -> Result<()> {
     if let Some(error) = &status.error {
         bail!("{error}")
     }
+    if let Some(error) = status.peer_errors.values().next() {
+        for (peer, stats) in &status.stats {
+            let count_relay = |candidates: &[String]| {
+                candidates
+                    .iter()
+                    .filter(|value| value.starts_with("Relay "))
+                    .count()
+            };
+            eprintln!(
+                "ICE {}, relay candidates local={} remote={}, SDP sent={} recv={}",
+                stats.ice.connection,
+                count_relay(&stats.ice.local),
+                count_relay(&stats.ice.remote),
+                status.sdp.get(peer).map_or(0, |count| count.sent),
+                status.sdp.get(peer).map_or(0, |count| count.recv),
+            );
+            for pair in &stats.ice.pairs {
+                eprintln!("ICE pair {pair}");
+            }
+        }
+        bail!("{error}");
+    }
     ensure!(
-        status.routes.len() == peers && status.routes.values().all(|route| *route == Route::Direct),
-        "ICE did not select a direct route"
+        status.routes.len() == peers && status.routes.values().all(|selected| *selected == route),
+        "ICE did not select the expected media route"
     );
     Ok(())
 }
@@ -407,6 +430,7 @@ pub async fn wss(endpoint: &str) -> Result<()> {
         trusted_ca: None,
         stun: None,
         turn: None,
+        relay_only: false,
         hello: ClientMessage::Create {
             profile: profile(0),
         },
@@ -511,13 +535,28 @@ pub fn system_audio(seconds: u64) -> Result<()> {
     Ok(())
 }
 
-pub async fn video(endpoint: &str, ca: PathBuf) -> Result<()> {
+pub async fn video(endpoint: &str, ca: PathBuf, relay_only: bool) -> Result<()> {
+    let turn = if relay_only {
+        let (_, settings) = settings_path()?;
+        Some((
+            settings.turn.context("Missing TURN URL in profile")?,
+            settings
+                .turn_user
+                .context("Missing TURN username in profile")?,
+            settings
+                .turn_pass
+                .context("Missing TURN password in profile")?,
+        ))
+    } else {
+        None
+    };
     let options = |hello| -> Result<_> {
         Ok(Options {
             server: server_url(endpoint)?,
             trusted_ca: Some(ca.clone()),
             stun: None,
-            turn: None,
+            turn: turn.clone(),
+            relay_only,
             hello,
         })
     };
@@ -546,8 +585,21 @@ pub async fn video(endpoint: &str, ca: PathBuf) -> Result<()> {
         })?,
         || {},
     );
-    wait_for_media(&mut a, 1).await?;
-    wait_for_media(&mut b, 1).await?;
+    let route = if relay_only {
+        Route::Relayed
+    } else {
+        Route::Direct
+    };
+    let (a_route, b_route) = tokio::join!(
+        wait_for_media(&mut a, 1, route),
+        wait_for_media(&mut b, 1, route),
+    );
+    a_route?;
+    b_route?;
+    println!(
+        "Both clients selected {}",
+        if relay_only { "Relayed" } else { "Direct" }
+    );
     let a_id = a.status.borrow().own_id.unwrap();
     let b_id = b.status.borrow().own_id.unwrap();
 
@@ -562,7 +614,7 @@ pub async fn video(endpoint: &str, ca: PathBuf) -> Result<()> {
             pixel[3] = 255;
         }
     }
-    let mut encoder = bunker_media::Encoder::new(2_000_000, 30)?;
+    let mut encoder = bunker_media::Encoder::new(2_000_000, 25)?;
     let send_frames =
         |encoder: &mut bunker_media::Encoder, session: &Session, count: usize| -> Result<()> {
             for _ in 0..count {
@@ -594,16 +646,69 @@ pub async fn video(endpoint: &str, ca: PathBuf) -> Result<()> {
     )
     .await??;
     encoder.force_keyframe();
-    send_frames(&mut encoder, &a, 60)?;
     let mut decoder = bunker_media::Decoder::new()?;
     let mut decoded = None;
     let mut units = 0;
-    while let Ok(packet) = b.video_received.try_recv() {
-        units += 1;
-        if let Some(frame) = decoder.decode(&packet.data)? {
-            decoded = Some(frame);
+    let mut frames_decoded = 0;
+    let mut video_errors = 0;
+    let mut voice_a = Encoder::new()?;
+    let mut voice_b = Encoder::new()?;
+    let mut system = Encoder::new()?;
+    let mut a_to_b = Meter::new(Some(329.63))?;
+    let mut b_to_a = Meter::new(Some(523.25))?;
+    let mut system_to_b = Meter::new(Some(660.0))?;
+    let mut ticker = interval(FRAME_TIME);
+    ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let startup_keyframe_tick =
+        usize::try_from(crate::video::STARTUP_KEYFRAME_DELAY.as_millis() / FRAME_TIME.as_millis())?;
+    for frame in 0..130 {
+        ticker.tick().await;
+        if frame == startup_keyframe_tick {
+            encoder.force_keyframe();
+        }
+        a.transmit
+            .try_send(encode(&mut voice_a, &tone(frame, 329.63))?)?;
+        b.transmit
+            .try_send(encode(&mut voice_b, &tone(frame, 523.25))?)?;
+        a.system
+            .try_send(encode(&mut system, &tone(frame, 660.0))?)?;
+        if frame % 2 == 0
+            && let Some(unit) = encoder.encode(&bgra, width as u32, height as u32)?
+        {
+            a.video.try_send(Bytes::from(unit))?;
+        }
+        while let Ok(packet) = b.video_received.try_recv() {
+            units += 1;
+            match decoder.decode(&packet.data) {
+                Ok(Some(frame)) => {
+                    frames_decoded += 1;
+                    decoded = Some(frame);
+                }
+                Ok(None) => {}
+                Err(_) => video_errors += 1,
+            }
+        }
+        while let Ok(packet) = a.received.try_recv() {
+            b_to_a.record(packet, None)?;
+        }
+        while let Ok(packet) = b.received.try_recv() {
+            a_to_b.record(packet, None)?;
+        }
+        while let Ok(packet) = b.system_received.try_recv() {
+            system_to_b.record(packet, None)?;
         }
     }
+    a_to_b.verify("Voice A → B")?;
+    b_to_a.verify("Voice B → A")?;
+    system_to_b.verify("System audio A → B")?;
+    ensure!(
+        units >= 20,
+        "Too few H264 access units reached the viewer: {units}"
+    );
+    ensure!(
+        frames_decoded >= 45,
+        "Only {frames_decoded} video frames decoded from {units} access units ({video_errors} decoder errors)"
+    );
     let frame = decoded.context("No decoded video frame")?;
     assert_eq!(
         (frame.width as usize, frame.height as usize),
@@ -619,52 +724,9 @@ pub async fn video(endpoint: &str, ca: PathBuf) -> Result<()> {
     }
     let mean = error as f64 / (width * height * 3) as f64;
     ensure!(mean < 12.0, "Decoded video diverged: mean error {mean}");
-    println!("Subscribed viewer decoded {units} H264 access units, mean error {mean:.2}");
-
-    let mut system = bunker_capture::start_system_audio()?;
-    let system_control = a.control();
-    let system_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let thread_stop = system_stop.clone();
-    let system_thread = std::thread::spawn(move || {
-        let mut sound = Encoder::new().unwrap();
-        let mut opus = [0_u8; 1275];
-        while !thread_stop.load(std::sync::atomic::Ordering::Relaxed) {
-            std::thread::sleep(Duration::from_millis(20));
-            if system.capture.slots() >= FRAME {
-                let pcm = next_frame(&mut system.capture);
-                if let Ok(count) = sound.encode(&pcm, &mut opus) {
-                    let _ = system_control
-                        .system
-                        .try_send(Bytes::copy_from_slice(&opus[..count]));
-                }
-            }
-        }
-    });
-    let mut system_decoder = Decoder::new()?;
-    let mut system_samples = 0_usize;
-    let mut drain = |samples: &mut usize| {
-        while let Ok(packet) = b.system_received.try_recv() {
-            let _ = system_decoder.receive(packet.sequence, &packet.data, |pcm| {
-                *samples += pcm.len();
-            });
-        }
-    };
-    for _ in 0..30 {
-        std::thread::sleep(Duration::from_millis(50));
-        drain(&mut system_samples);
-    }
-    system_stop.store(true, std::sync::atomic::Ordering::Relaxed);
-    let _ = system_thread.join();
-    let drain_deadline = std::time::Instant::now() + Duration::from_secs(2);
-    while system_samples < RATE as usize && std::time::Instant::now() < drain_deadline {
-        drain(&mut system_samples);
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    ensure!(
-        system_samples >= RATE as usize,
-        "System sound did not cross WebRTC"
+    println!(
+        "Viewer decoded {frames_decoded} frames from {units} H264 access units, mean error {mean:.2}, decoder errors {video_errors}"
     );
-    println!("System sound crossed WebRTC: {system_samples} decoded samples");
 
     b.control().watch(a_id, false);
     timeout(
@@ -672,11 +734,19 @@ pub async fn video(endpoint: &str, ca: PathBuf) -> Result<()> {
         a.status.wait_for(|status| !status.watchers.contains(&b_id)),
     )
     .await??;
+    tokio::time::sleep(Duration::from_millis(250)).await;
     while b.video_received.try_recv().is_ok() {}
+    while b.system_received.try_recv().is_ok() {}
     send_frames(&mut encoder, &a, 10)?;
+    a.system.try_send(encode(&mut system, &tone(0, 660.0))?)?;
+    tokio::time::sleep(Duration::from_millis(250)).await;
     ensure!(
         b.video_received.try_recv().is_err(),
         "Video kept flowing after unsubscribe"
+    );
+    ensure!(
+        b.system_received.try_recv().is_err(),
+        "System audio kept flowing after unsubscribe"
     );
     a.control().share(false);
     timeout(
@@ -684,7 +754,7 @@ pub async fn video(endpoint: &str, ca: PathBuf) -> Result<()> {
         b.status.wait_for(|status| !status.sharing.contains(&a_id)),
     )
     .await??;
-    println!("Unsubscribe stopped the video; sharing announcement withdrawn");
+    println!("Unsubscribe stopped video and system audio; sharing announcement withdrawn");
     Ok(())
 }
 

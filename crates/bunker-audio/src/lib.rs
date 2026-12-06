@@ -8,7 +8,7 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use cpal::{
-    Device, FromSample, Sample, SampleFormat, SizedSample, Stream, StreamConfig,
+    Device, ErrorKind, FromSample, Sample, SampleFormat, SizedSample, Stream, StreamConfig,
     traits::{DeviceTrait, HostTrait, StreamTrait},
 };
 use opus::{Application, Bitrate, Channels};
@@ -23,13 +23,14 @@ pub type PcmFrame = [f32; FRAME];
 pub struct Controls {
     pub muted: AtomicBool,
     pub deafened: AtomicBool,
-    pub device_error: AtomicBool,
     pub ptt: AtomicBool,
 }
 
 pub struct Devices {
     _input: Stream,
     _output: Stream,
+    input_errors: Consumer<cpal::Error>,
+    output_errors: Consumer<cpal::Error>,
     pub capture: Consumer<f32>,
     pub playback: Producer<f32>,
     pub backend: &'static str,
@@ -59,47 +60,85 @@ impl Devices {
         .context("Selected playback device unavailable")?;
         let (input_writer, capture) = RingBuffer::new(FRAME * 4);
         let (playback, output_reader) = RingBuffer::new(FRAME * 6);
-        let (input_config, input_format) = select_config(&source, true)?;
-        let (output_config, output_format) = select_config(&sink, false)?;
+        let (input_errors, capture_errors) = RingBuffer::new(1);
+        let (output_errors, playback_errors) = RingBuffer::new(1);
+        let (input_config, input_format) =
+            select_config(&source, true).context("Could not configure microphone")?;
+        let (output_config, output_format) =
+            select_config(&sink, false).context("Could not configure playback")?;
         let input = match input_format {
-            SampleFormat::F32 => {
-                input::<f32>(&source, input_config, input_writer, controls.clone())
-            }
-            SampleFormat::I16 => {
-                input::<i16>(&source, input_config, input_writer, controls.clone())
-            }
-            SampleFormat::I32 => {
-                input::<i32>(&source, input_config, input_writer, controls.clone())
-            }
-            SampleFormat::U16 => {
-                input::<u16>(&source, input_config, input_writer, controls.clone())
-            }
+            SampleFormat::F32 => input::<f32>(
+                &source,
+                input_config,
+                input_writer,
+                controls.clone(),
+                input_errors,
+            ),
+            SampleFormat::I16 => input::<i16>(
+                &source,
+                input_config,
+                input_writer,
+                controls.clone(),
+                input_errors,
+            ),
+            SampleFormat::I32 => input::<i32>(
+                &source,
+                input_config,
+                input_writer,
+                controls.clone(),
+                input_errors,
+            ),
+            SampleFormat::U16 => input::<u16>(
+                &source,
+                input_config,
+                input_writer,
+                controls.clone(),
+                input_errors,
+            ),
             _ => bail!("Unsupported microphone sample format"),
-        }?;
+        }
+        .context("Could not open microphone stream")?;
+        let output_errors = stream_errors(output_errors);
         let output = match output_format {
             SampleFormat::F32 => {
-                output::<f32>(&sink, output_config, output_reader, controls.clone())
+                output::<f32>(&sink, output_config, output_reader, controls, output_errors)
             }
             SampleFormat::I16 => {
-                output::<i16>(&sink, output_config, output_reader, controls.clone())
+                output::<i16>(&sink, output_config, output_reader, controls, output_errors)
             }
             SampleFormat::I32 => {
-                output::<i32>(&sink, output_config, output_reader, controls.clone())
+                output::<i32>(&sink, output_config, output_reader, controls, output_errors)
             }
             SampleFormat::U16 => {
-                output::<u16>(&sink, output_config, output_reader, controls.clone())
+                output::<u16>(&sink, output_config, output_reader, controls, output_errors)
             }
             _ => bail!("Unsupported playback sample format"),
-        }?;
+        }
+        .context("Could not open playback stream")?;
         input.play().context("Could not start microphone")?;
         output.play().context("Could not start playback")?;
         Ok(Self {
             _input: input,
             _output: output,
+            input_errors: capture_errors,
+            output_errors: playback_errors,
             capture,
             playback,
             backend,
         })
+    }
+
+    pub fn take_error(&mut self) -> Option<anyhow::Error> {
+        self.input_errors
+            .pop()
+            .ok()
+            .map(|error| anyhow::Error::new(error).context("Microphone stream interrupted"))
+            .or_else(|| {
+                self.output_errors
+                    .pop()
+                    .ok()
+                    .map(|error| anyhow::Error::new(error).context("Playback stream interrupted"))
+            })
     }
 }
 
@@ -107,6 +146,7 @@ impl Devices {
 /// the endpoint plays. Used for share system sound on Windows.
 pub struct Loopback {
     _input: Stream,
+    errors: Consumer<cpal::Error>,
     pub capture: Consumer<f32>,
     pub backend: &'static str,
 }
@@ -121,20 +161,26 @@ impl Loopback {
         }
         .context("Selected playback device unavailable for loopback")?;
         let (writer, capture) = RingBuffer::new(FRAME * 4);
+        let (errors, stream_errors) = RingBuffer::new(1);
         let (config, format) = select_config(&device, false)?;
         let input = match format {
-            SampleFormat::F32 => input::<f32>(&device, config, writer, controls.clone()),
-            SampleFormat::I16 => input::<i16>(&device, config, writer, controls.clone()),
-            SampleFormat::I32 => input::<i32>(&device, config, writer, controls.clone()),
-            SampleFormat::U16 => input::<u16>(&device, config, writer, controls.clone()),
+            SampleFormat::F32 => input::<f32>(&device, config, writer, controls, errors),
+            SampleFormat::I16 => input::<i16>(&device, config, writer, controls, errors),
+            SampleFormat::I32 => input::<i32>(&device, config, writer, controls, errors),
+            SampleFormat::U16 => input::<u16>(&device, config, writer, controls, errors),
             _ => bail!("Unsupported loopback sample format"),
         }?;
         input.play().context("Could not start loopback capture")?;
         Ok(Self {
             _input: input,
+            errors: stream_errors,
             capture,
             backend,
         })
+    }
+
+    pub fn take_error(&mut self) -> Option<cpal::Error> {
+        self.errors.pop().ok()
     }
 }
 
@@ -243,12 +289,12 @@ fn input<T: SizedSample + Sample>(
     config: StreamConfig,
     mut writer: Producer<f32>,
     controls: Arc<Controls>,
+    errors: Producer<cpal::Error>,
 ) -> Result<Stream>
 where
     f32: FromSample<T>,
 {
     let channels = usize::from(config.channels);
-    let errors = controls.clone();
     Ok(device.build_input_stream(
         config,
         move |data: &[T], _| {
@@ -268,7 +314,7 @@ where
                 }
             }
         },
-        move |_| errors.device_error.store(true, Relaxed),
+        stream_errors(errors),
         Some(Duration::from_secs(2)),
     )?)
 }
@@ -278,9 +324,9 @@ fn output<T: SizedSample + FromSample<f32>>(
     config: StreamConfig,
     mut reader: Consumer<f32>,
     controls: Arc<Controls>,
+    errors: impl FnMut(cpal::Error) + Send + 'static,
 ) -> Result<Stream> {
     let channels = usize::from(config.channels);
-    let errors = controls.clone();
     let mut buffered = false;
     Ok(device.build_output_stream(
         config,
@@ -299,9 +345,21 @@ fn output<T: SizedSample + FromSample<f32>>(
                 frame.fill(T::from_sample(if deafen { 0.0 } else { sample }));
             }
         },
-        move |_| errors.device_error.store(true, Relaxed),
+        errors,
         Some(Duration::from_secs(2)),
     )?)
+}
+
+fn stream_errors(mut writer: Producer<cpal::Error>) -> impl FnMut(cpal::Error) + Send + 'static {
+    move |error| {
+        // CPAL reports these while the stream continues to run.
+        if !matches!(
+            error.kind(),
+            ErrorKind::Xrun | ErrorKind::DeviceChanged | ErrorKind::RealtimeDenied
+        ) {
+            let _ = writer.push(error);
+        }
+    }
 }
 
 /// Pull one frame and discard older samples if the consumer has fallen behind.
@@ -378,6 +436,24 @@ impl Decoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reports_stream_failure_without_treating_wasapi_xruns_as_disconnects() {
+        let (writer, mut reader) = RingBuffer::new(1);
+        let mut callback = stream_errors(writer);
+        for kind in [
+            ErrorKind::Xrun,
+            ErrorKind::DeviceChanged,
+            ErrorKind::RealtimeDenied,
+        ] {
+            callback(kind.into());
+        }
+        assert!(reader.pop().is_err());
+        let failure =
+            cpal::Error::with_message(ErrorKind::StreamInvalidated, "WASAPI endpoint changed");
+        callback(failure.clone());
+        assert_eq!(reader.pop().unwrap(), failure);
+    }
 
     #[test]
     fn gate_preserves_onset_then_closes_after_hold() {
