@@ -13,6 +13,7 @@ use crate::{Packet, PeerStats, Route, VideoPacket, peer::Peer};
 pub struct Transport {
     pub loopback: bool,
     pub stun: Option<String>,
+    pub turn: Option<(String, String, String)>,
     pub audio: mpsc::Sender<Packet>,
     pub video: mpsc::Sender<VideoPacket>,
     pub system: mpsc::Sender<Packet>,
@@ -53,6 +54,7 @@ impl Link {
                 id,
                 transport.loopback,
                 transport.stun.as_deref(),
+                transport.turn.as_ref(),
                 transport.audio,
                 transport.video,
                 transport.system,

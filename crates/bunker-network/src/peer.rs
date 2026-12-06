@@ -162,6 +162,7 @@ impl Peer {
         id: u64,
         loopback: bool,
         stun: Option<&str>,
+        turn: Option<&(String, String, String)>,
         received: mpsc::Sender<Packet>,
         video: mpsc::Sender<VideoPacket>,
         system: mpsc::Sender<Packet>,
@@ -227,6 +228,17 @@ impl Peer {
             ice.push(RTCIceServer {
                 urls: vec![url.to_owned()],
                 ..Default::default()
+            });
+        }
+        if let Some((url, user, pass)) = turn {
+            ensure!(
+                url.starts_with("turn:") && !loopback,
+                "TURN requires turn:host:port on a non-loopback connection"
+            );
+            ice.push(RTCIceServer {
+                urls: vec![url.clone()],
+                username: user.clone(),
+                credential: pass.clone(),
             });
         }
         let ssrc = getrandom::u32().map_err(|error| anyhow::anyhow!("{error}"))?;

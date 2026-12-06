@@ -78,6 +78,10 @@ catalog! {
     BadInvite: "Check the invitation link or code.", "Проверьте ссылку или код приглашения.";
     BadServer: "Use wss://host[:port]/v3/rooms for signaling.", "Укажите адрес сигнализации в формате wss://host[:порт]/v3/rooms.";
     BadStun: "Use stun:host:port for STUN.", "Укажите STUN в формате stun:хост:порт.";
+    Turn: "TURN address (optional)", "Адрес TURN (необязательно)";
+    TurnUser: "TURN user", "Пользователь TURN";
+    TurnPass: "TURN password", "Пароль TURN";
+    BadTurn: "Use turn:host:port for TURN.", "Укажите TURN в формате turn:хост:порт.";
     Room: "Voice room", "Голосовая комната";
     RoomDirect: "Direct mode · Opus", "Режим Direct · Opus";
     Members: "Participants", "Участники";

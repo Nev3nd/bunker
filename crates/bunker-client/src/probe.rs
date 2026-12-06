@@ -45,6 +45,7 @@ pub async fn direct(endpoint: &str, ca: PathBuf, device_audio: bool) -> Result<(
             server: server_url(endpoint)?,
             trusted_ca,
             stun: None,
+            turn: None,
             hello,
         })
     };
@@ -405,6 +406,7 @@ pub async fn wss(endpoint: &str) -> Result<()> {
         server: server_url(endpoint)?,
         trusted_ca: None,
         stun: None,
+        turn: None,
         hello: ClientMessage::Create {
             profile: profile(0),
         },
@@ -515,6 +517,7 @@ pub async fn video(endpoint: &str, ca: PathBuf) -> Result<()> {
             server: server_url(endpoint)?,
             trusted_ca: Some(ca.clone()),
             stun: None,
+            turn: None,
             hello,
         })
     };

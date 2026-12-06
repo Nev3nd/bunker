@@ -42,6 +42,9 @@ pub struct Bunker {
     draft: Settings,
     ca_path: String,
     stun: String,
+    turn: String,
+    turn_user: String,
+    turn_pass: String,
     page: Page,
     invite: String,
     focus_name: bool,
@@ -96,6 +99,9 @@ impl Bunker {
             settings,
             ca_path: String::new(),
             stun: String::new(),
+            turn: String::new(),
+            turn_user: String::new(),
+            turn_pass: String::new(),
             page,
             invite,
             focus_name: true,
@@ -149,6 +155,9 @@ impl Bunker {
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default();
         self.stun = self.settings.stun.clone().unwrap_or_default();
+        self.turn = self.settings.turn.clone().unwrap_or_default();
+        self.turn_user = self.settings.turn_user.clone().unwrap_or_default();
+        self.turn_pass = self.settings.turn_pass.clone().unwrap_or_default();
         self.go(Page::Settings);
         self.scan_devices(ctx);
     }
@@ -244,6 +253,13 @@ impl Bunker {
             hello,
             trusted_ca: self.settings.trusted_ca.clone(),
             stun: self.settings.stun.clone(),
+            turn: self.settings.turn.clone().map(|url| {
+                (
+                    url,
+                    self.settings.turn_user.clone().unwrap_or_default(),
+                    self.settings.turn_pass.clone().unwrap_or_default(),
+                )
+            }),
         };
         let ctx = ctx.clone();
         match Call::spawn(
@@ -373,6 +389,9 @@ impl Bunker {
         );
         field(ui, Text::Ca.get(language), &mut self.ca_path, 1024);
         field(ui, Text::Stun.get(language), &mut self.stun, 512);
+        field(ui, Text::Turn.get(language), &mut self.turn, 512);
+        field(ui, Text::TurnUser.get(language), &mut self.turn_user, 128);
+        field(ui, Text::TurnPass.get(language), &mut self.turn_pass, 128);
         ui.separator();
         self.audio_settings(ui, language);
         ui.separator();
@@ -404,6 +423,8 @@ impl Bunker {
                 self.error = Some(Text::BadServer.get(language).into());
             } else if !self.stun.trim().is_empty() && !self.stun.trim().starts_with("stun:") {
                 self.error = Some(Text::BadStun.get(language).into());
+            } else if !self.turn.trim().is_empty() && !self.turn.trim().starts_with("turn:") {
+                self.error = Some(Text::BadTurn.get(language).into());
             } else {
                 self.draft.name = self.draft.name.trim().to_owned();
                 self.draft.server = self.draft.server.trim().to_owned();
@@ -411,6 +432,12 @@ impl Bunker {
                     (!self.ca_path.trim().is_empty()).then(|| PathBuf::from(self.ca_path.trim()));
                 self.draft.stun =
                     (!self.stun.trim().is_empty()).then(|| self.stun.trim().to_owned());
+                self.draft.turn =
+                    (!self.turn.trim().is_empty()).then(|| self.turn.trim().to_owned());
+                self.draft.turn_user =
+                    (!self.turn_user.trim().is_empty()).then(|| self.turn_user.trim().to_owned());
+                self.draft.turn_pass =
+                    (!self.turn_pass.trim().is_empty()).then(|| self.turn_pass.trim().to_owned());
                 if self.keep_settings(self.draft.clone()) {
                     self.go(Page::Home);
                 }

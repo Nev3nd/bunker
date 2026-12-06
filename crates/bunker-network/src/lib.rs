@@ -38,6 +38,8 @@ pub struct Options {
     pub server: Url,
     pub trusted_ca: Option<PathBuf>,
     pub stun: Option<String>,
+    /// turn:host:port with long-term credentials.
+    pub turn: Option<(String, String, String)>,
     pub hello: ClientMessage,
 }
 
@@ -253,6 +255,7 @@ impl<W: Fn()> Runner<W> {
         let transport = Transport {
             loopback,
             stun: options.stun,
+            turn: options.turn,
             audio: self.output.clone(),
             video: self.video_output.clone(),
             system: self.system_output.clone(),

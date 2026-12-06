@@ -143,6 +143,9 @@ pub struct Settings {
     pub server: String,
     pub trusted_ca: Option<PathBuf>,
     pub stun: Option<String>,
+    pub turn: Option<String>,
+    pub turn_user: Option<String>,
+    pub turn_pass: Option<String>,
     pub audio: AudioSettings,
     pub share: ShareSettings,
 }
@@ -156,6 +159,9 @@ impl Default for Settings {
             server: DEFAULT_SERVER.into(),
             trusted_ca: None,
             stun: None,
+            turn: None,
+            turn_user: None,
+            turn_pass: None,
             audio: AudioSettings::default(),
             share: ShareSettings::default(),
         }
