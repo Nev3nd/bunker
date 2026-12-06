@@ -132,7 +132,8 @@ pub fn start(grant: Grant) -> Result<Capture> {
     Ok(Capture::new(events, stop, thread))
 }
 
-pub fn start_system_audio() -> Result<SystemAudio> {
+pub fn start_system_audio(output: Option<&str>) -> Result<SystemAudio> {
+    let output = output.map(str::to_owned);
     let (producer, capture) = rtrb::RingBuffer::new(960 * 4);
     let stop = Arc::new(AtomicBool::new(false));
     let error = Arc::new(Mutex::new(None));
@@ -142,13 +143,14 @@ pub fn start_system_audio() -> Result<SystemAudio> {
         .name("bunker-system-audio".into())
         .spawn(move || {
             let controls = Arc::new(bunker_audio::Controls::default());
-            let mut loopback = match bunker_audio::Loopback::open(controls, None) {
-                Ok(loopback) => loopback,
-                Err(failure) => {
-                    *thread_error.lock().unwrap() = Some(failure.to_string());
-                    return;
-                }
-            };
+            let mut loopback =
+                match bunker_audio::CaptureDevice::loopback(controls, output.as_deref()) {
+                    Ok(loopback) => loopback,
+                    Err(failure) => {
+                        *thread_error.lock().unwrap() = Some(failure.to_string());
+                        return;
+                    }
+                };
             let mut producer = producer;
             while !thread_stop.load(Relaxed) {
                 std::thread::sleep(Duration::from_millis(20));
@@ -156,7 +158,7 @@ pub fn start_system_audio() -> Result<SystemAudio> {
                     *thread_error.lock().unwrap() = Some(failure.to_string());
                     return;
                 }
-                while let Ok(sample) = loopback.capture.pop() {
+                while let Ok(sample) = loopback.samples.pop() {
                     if producer.push(sample).is_err() {
                         break;
                     }

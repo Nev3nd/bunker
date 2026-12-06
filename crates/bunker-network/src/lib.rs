@@ -4,7 +4,10 @@ use std::{
     io::BufReader,
     net::IpAddr,
     path::PathBuf,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    },
     time::Duration,
 };
 
@@ -112,6 +115,7 @@ pub struct Session {
     pub video_received: mpsc::Receiver<VideoPacket>,
     pub system: mpsc::Sender<Bytes>,
     pub system_received: mpsc::Receiver<Packet>,
+    video_dropped: Arc<AtomicBool>,
     control: mpsc::Sender<ClientMessage>,
     stop: CancellationToken,
 }
@@ -123,10 +127,15 @@ pub struct Control {
     pub transmit: mpsc::Sender<Bytes>,
     pub video: mpsc::Sender<Bytes>,
     pub system: mpsc::Sender<Bytes>,
+    video_dropped: Arc<AtomicBool>,
     control: mpsc::Sender<ClientMessage>,
 }
 
 impl Control {
+    pub fn take_video_drop(&self) -> bool {
+        self.video_dropped.swap(false, Relaxed)
+    }
+
     pub fn share(&self, sharing: bool) {
         let _ = self.control.try_send(ClientMessage::Media {
             to: 0,
@@ -153,6 +162,7 @@ impl Session {
             transmit: self.transmit.clone(),
             video: self.video.clone(),
             system: self.system.clone(),
+            video_dropped: self.video_dropped.clone(),
             control: self.control.clone(),
         }
     }
@@ -167,6 +177,8 @@ impl Session {
         let (output, received) = mpsc::channel(32);
         let (video, video_input) = mpsc::channel(3);
         let (video_output, video_received) = mpsc::channel(8);
+        let video_dropped = Arc::new(AtomicBool::new(false));
+        let dropped = video_dropped.clone();
         let (system, system_input) = mpsc::channel(3);
         let (system_output, system_received) = mpsc::channel(32);
         let (control, controls) = mpsc::channel(8);
@@ -178,6 +190,7 @@ impl Session {
                 output,
                 video_input,
                 video_output,
+                video_dropped: dropped,
                 system_input,
                 system_output,
                 controls,
@@ -208,6 +221,7 @@ impl Session {
             received,
             video,
             video_received,
+            video_dropped,
             system,
             system_received,
             control,
@@ -229,6 +243,7 @@ struct Runner<W> {
     output: mpsc::Sender<Packet>,
     video_input: mpsc::Receiver<Bytes>,
     video_output: mpsc::Sender<VideoPacket>,
+    video_dropped: Arc<AtomicBool>,
     system_input: mpsc::Receiver<Bytes>,
     system_output: mpsc::Sender<Packet>,
     controls: mpsc::Receiver<ClientMessage>,
@@ -340,8 +355,10 @@ impl<W: Fn()> Runner<W> {
                 Some(data) = self.video_input.recv() => {
                     let status = self.status.borrow();
                     for id in &status.watchers {
-                        if let Some(peer) = self.peers.get(id) {
-                            let _ = peer.video.try_send(data.clone());
+                        if let Some(peer) = self.peers.get(id)
+                            && let Err(mpsc::error::TrySendError::Full(_)) = peer.video.try_send(data.clone())
+                        {
+                            self.video_dropped.store(true, Relaxed);
                         }
                     }
                 }

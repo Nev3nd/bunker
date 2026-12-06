@@ -31,7 +31,8 @@ fn main() -> Result<()> {
             .and_then(|value| value.into_string().ok())
             .and_then(|value| value.parse().ok())
             .unwrap_or(3);
-        return probe::system_audio(seconds);
+        let output = args.next().and_then(|value| value.into_string().ok());
+        return probe::system_audio(seconds, output.as_deref());
     }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)

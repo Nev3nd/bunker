@@ -1,7 +1,8 @@
 use std::{
     collections::BTreeMap,
     path::PathBuf,
-    sync::{atomic::Ordering::Relaxed, mpsc},
+    sync::{Arc, atomic::Ordering::Relaxed, mpsc},
+    time::Duration,
 };
 
 use bunker_core::{
@@ -27,7 +28,7 @@ const ACCENT: Color32 = Color32::from_rgb(159, 190, 218);
 const MUTED: Color32 = Color32::from_rgb(167, 180, 193);
 const WARNING: Color32 = Color32::from_rgb(241, 161, 142);
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Page {
     Home,
     Profile,
@@ -58,7 +59,7 @@ pub struct Bunker {
     share: Option<video::Share>,
     watching: Option<u64>,
     fullscreen: bool,
-    video_textures: BTreeMap<u64, egui::TextureHandle>,
+    video_textures: BTreeMap<u64, (egui::TextureHandle, Arc<bunker_media::RgbaFrame>)>,
     runtime: Runtime,
 }
 
@@ -130,6 +131,14 @@ impl Bunker {
         self.page = page;
     }
 
+    fn go_back(&mut self) {
+        self.go(if self.call.is_some() {
+            Page::Room
+        } else {
+            Page::Home
+        });
+    }
+
     fn edit_profile(&mut self) {
         self.draft = self.settings.clone();
         self.focus_name = true;
@@ -168,6 +177,20 @@ impl Bunker {
             return false;
         }
         self.settings = settings;
+        if let Some(call) = &self.call {
+            call.audio_settings.send_if_modified(|active| {
+                if *active == self.settings.audio {
+                    return false;
+                }
+                active.clone_from(&self.settings.audio);
+                true
+            });
+        }
+        if let Some(share) = &self.share {
+            share
+                .settings
+                .send_replace(video::ShareConfig::from(&self.settings));
+        }
         true
     }
 
@@ -299,14 +322,16 @@ impl Bunker {
                 .line_segment([pos(8.0, 13.0), pos(14.0, 13.0)], Stroke::new(1.7, ACCENT));
             ui.label(RichText::new("BUNKER").strong().size(17.0));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if self.page == Page::Home && ui.button(self.t(Text::Settings)).clicked() {
+                if matches!(self.page, Page::Home | Page::Room)
+                    && ui.button(self.t(Text::Settings)).clicked()
+                {
                     self.edit_settings(ui.ctx());
                 }
                 if (matches!(self.page, Page::Modes | Page::Settings)
                     || self.page == Page::Profile && valid_name(&self.settings.name))
                     && ui.button(self.t(Text::Back)).clicked()
                 {
-                    self.go(Page::Home);
+                    self.go_back();
                 }
             });
         });
@@ -382,6 +407,9 @@ impl Bunker {
         let language = self.draft.language;
         ui.add_space(10.0);
         ui.label(RichText::new(Text::Network.get(language)).strong());
+        if self.call.is_some() {
+            ui.label(RichText::new(Text::NetworkNextCall.get(language)).color(MUTED));
+        }
         field(
             ui,
             Text::Endpoint.get(language),
@@ -392,11 +420,45 @@ impl Bunker {
         field(ui, Text::Stun.get(language), &mut self.stun, 512);
         field(ui, Text::Turn.get(language), &mut self.turn, 512);
         field(ui, Text::TurnUser.get(language), &mut self.turn_user, 128);
-        field(ui, Text::TurnPass.get(language), &mut self.turn_pass, 128);
+        input_field(
+            ui,
+            Text::TurnPass.get(language),
+            egui::TextEdit::singleline(&mut self.turn_pass).password(true),
+            128,
+        );
         ui.separator();
         self.audio_settings(ui, language);
         ui.separator();
         ui.label(RichText::new(Text::ScreenSharing.get(language)).strong());
+        let sound = &mut self.draft.share_audio_output;
+        let no_sound = Text::NoShareAudio.get(language);
+        let sound_label = match sound {
+            None => no_sound,
+            Some(id) => self
+                .devices
+                .1
+                .iter()
+                .find(|device| &device.id == id)
+                .map_or(Text::MissingDevice.get(language), |device| {
+                    device.label.as_str()
+                }),
+        };
+        ui.horizontal(|ui| {
+            ui.label(Text::ShareAudio.get(language));
+            egui::ComboBox::from_id_salt("share-audio-output")
+                .selected_text(sound_label)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(sound, None, no_sound);
+                    for device in &self.devices.1 {
+                        if bunker_audio::explicit_output_id(&device.id).is_some() {
+                            ui.selectable_value(sound, Some(device.id.clone()), &device.label);
+                        }
+                    }
+                });
+        });
+        if sound.is_some() {
+            ui.label(RichText::new(Text::SeparateShareAudio.get(language)).color(MUTED));
+        }
         let share = &mut self.draft.share;
         ui.label(Text::Resolution.get(language));
         ui.horizontal_wrapped(|ui| {
@@ -440,7 +502,7 @@ impl Bunker {
                 self.draft.turn_pass =
                     (!self.turn_pass.trim().is_empty()).then(|| self.turn_pass.trim().to_owned());
                 if self.keep_settings(self.draft.clone()) {
-                    self.go(Page::Home);
+                    self.go_back();
                 }
             }
         }
@@ -528,6 +590,9 @@ impl Bunker {
             }
             if listen {
                 ui.label(t(Text::Headphones));
+                if let Some(error) = &*test.playback_error.borrow() {
+                    ui.colored_label(WARNING, format!("{} · {error}", t(Text::Playback)));
+                }
             }
             if ui.button(t(Text::StopTest)).clicked() {
                 self.mic_test = None;
@@ -572,13 +637,19 @@ impl Bunker {
         }
         if !levels.backend.is_empty() {
             ui.label(RichText::new(levels.backend).color(MUTED));
+        }
+        if let Some(error) = &levels.input_error {
+            ui.colored_label(WARNING, format!("{} · {error}", self.t(Text::Microphone)));
+        } else if call.controls.muted.load(Relaxed) {
+            ui.label(self.t(Text::MicMuted));
+        } else {
             ui.add(
                 egui::ProgressBar::new(f32::from(levels.input_percent) / 100.0)
                     .text(self.t(Text::InputSignal)),
             );
-        } else if let Some(error) = &levels.device_error {
-            ui.colored_label(WARNING, self.t(Text::AudioRecovering));
-            ui.colored_label(WARNING, error);
+        }
+        if let Some(error) = &levels.output_error {
+            ui.colored_label(WARNING, format!("{} · {error}", self.t(Text::Playback)));
         }
         if let Some(link) = state
             .link
@@ -731,7 +802,7 @@ impl Bunker {
                 let ctx = ui.ctx().clone();
                 match video::start(
                     &self.runtime,
-                    self.settings.share,
+                    video::ShareConfig::from(&self.settings),
                     call.control.clone(),
                     move || ctx.request_repaint(),
                 ) {
@@ -751,6 +822,9 @@ impl Bunker {
                 ShareState::Active => {
                     if call.state.borrow().watchers.is_empty() {
                         ui.label(RichText::new(self.t(Text::NoViewers)).color(MUTED));
+                    }
+                    if self.settings.share_audio_output.is_none() {
+                        ui.label(RichText::new(self.t(Text::NoShareAudio)).color(MUTED));
                     }
                 }
                 ShareState::Stopped => {}
@@ -800,21 +874,31 @@ impl Bunker {
                 }
             });
         }
+        self.video_textures
+            .retain(|id, _| self.watching == Some(*id));
         if let Some(id) = self.watching {
             let frame = call.video.lock().unwrap().get(&id).cloned();
             if let Some(frame) = frame {
-                let image = egui::ColorImage::from_rgba_unmultiplied(
-                    [frame.width as usize, frame.height as usize],
-                    &frame.data,
-                );
-                let texture = self.video_textures.entry(id).or_insert_with(|| {
-                    ui.ctx().load_texture(
-                        format!("video-{id}"),
-                        image.clone(),
-                        egui::TextureOptions::LINEAR,
+                let image = || {
+                    egui::ColorImage::from_rgba_unmultiplied(
+                        [frame.width as usize, frame.height as usize],
+                        &frame.data,
+                    )
+                };
+                let (texture, displayed) = self.video_textures.entry(id).or_insert_with(|| {
+                    (
+                        ui.ctx().load_texture(
+                            format!("video-{id}"),
+                            image(),
+                            egui::TextureOptions::LINEAR,
+                        ),
+                        frame.clone(),
                     )
                 });
-                texture.set(image, egui::TextureOptions::LINEAR);
+                if !Arc::ptr_eq(displayed, &frame) {
+                    texture.set(image(), egui::TextureOptions::LINEAR);
+                    *displayed = frame.clone();
+                }
                 let aspect = frame.width as f32 / frame.height.max(1) as f32;
                 let mut width = ui.available_width().min(640.0);
                 let mut height = width / aspect;
@@ -827,6 +911,14 @@ impl Bunker {
                     Vec2::new(width, height),
                 )));
                 if let Some(stats) = call.video_stats.lock().unwrap().get(&id) {
+                    let stale = stats
+                        .last
+                        .is_some_and(|last| last.elapsed() > Duration::from_secs(3));
+                    if stale {
+                        ui.colored_label(WARNING, self.t(Text::StalledVideo));
+                    } else {
+                        ui.ctx().request_repaint_after(Duration::from_secs(1));
+                    }
                     let unit = if self.settings.language == Language::Russian {
                         "Мбит/с"
                     } else {
@@ -837,8 +929,8 @@ impl Bunker {
                             "{}×{} · {:.0} fps · {:.1} {unit}",
                             stats.width,
                             stats.height,
-                            stats.fps,
-                            stats.kbps / 1000.0
+                            if stale { 0.0 } else { stats.fps },
+                            if stale { 0.0 } else { stats.kbps / 1000.0 }
                         ))
                         .color(MUTED)
                         .small(),
@@ -881,7 +973,7 @@ impl Bunker {
             self.fullscreen = false;
             self.video_textures.clear();
             self.call = None;
-            self.go(Page::Home);
+            self.go_back();
         }
     }
 }
@@ -903,13 +995,14 @@ impl eframe::App for Bunker {
             || self.page == Page::Profile && valid_name(&self.settings.name))
             && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
         {
-            self.go(Page::Home);
+            self.go_back();
         }
         egui::CentralPanel::default()
             .frame(Frame::new().fill(BACKGROUND).inner_margin(Margin::same(24)))
             .show(ui, |ui| {
                 self.header(ui);
                 egui::ScrollArea::vertical()
+                    .id_salt(self.page)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         ui.set_max_width(670.0);
@@ -934,7 +1027,10 @@ impl eframe::App for Bunker {
             });
         if self.fullscreen
             && let Some(id) = self.watching
-            && let Some(texture) = self.video_textures.get(&id).map(|texture| texture.id())
+            && let Some(texture) = self
+                .video_textures
+                .get(&id)
+                .map(|(texture, _)| texture.id())
             && let Some((width, height)) = self.call.as_ref().and_then(|call| {
                 call.video
                     .lock()
@@ -993,9 +1089,18 @@ fn primary(ui: &mut Ui, label: &str) -> egui::Response {
 }
 
 fn field(ui: &mut Ui, label: &str, value: &mut String, length: usize) -> egui::Response {
+    input_field(ui, label, egui::TextEdit::singleline(value), length)
+}
+
+fn input_field(
+    ui: &mut Ui,
+    label: &str,
+    editor: egui::TextEdit<'_>,
+    length: usize,
+) -> egui::Response {
     let caption = ui.label(label);
     let response = ui.add(
-        egui::TextEdit::singleline(value)
+        editor
             .desired_width(ui.available_width().min(560.0))
             .char_limit(length)
             .margin(Margin::symmetric(10, 8)),

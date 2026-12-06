@@ -35,7 +35,7 @@ pub enum VoiceMode {
     PushToTalk,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AudioSettings {
     pub input: Option<String>,
@@ -97,19 +97,23 @@ impl Resolution {
             Self::P1080 => 1080,
             Self::Native => return (width & !1, height & !1),
         };
-        let larger = width.max(height);
-        if larger <= cap {
-            return (width & !1, height & !1);
-        }
-        let scale = f64::from(cap) / f64::from(larger);
+        let wide = cap * 16 / 9;
+        let (max_width, max_height) = if width >= height {
+            (wide, cap)
+        } else {
+            (cap, wide)
+        };
+        let scale = (f64::from(max_width) / f64::from(width))
+            .min(f64::from(max_height) / f64::from(height))
+            .min(1.0);
         (
-            ((f64::from(width) * scale) as u32) & !1,
-            ((f64::from(height) * scale) as u32) & !1,
+            ((f64::from(width) * scale).round() as u32) & !1,
+            ((f64::from(height) * scale).round() as u32) & !1,
         )
     }
 }
 
-#[derive(Clone, Copy, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ShareSettings {
     pub resolution: Resolution,
@@ -128,6 +132,15 @@ impl Default for ShareSettings {
 }
 
 impl ShareSettings {
+    pub fn for_relay(mut self) -> Self {
+        if matches!(self.resolution, Resolution::P1080 | Resolution::Native) {
+            self.resolution = Resolution::P720;
+        }
+        self.fps = self.fps.min(30);
+        self.bitrate_kbps = self.bitrate_kbps.min(2500);
+        self
+    }
+
     fn normalize(&mut self) {
         self.fps = self.fps.clamp(1, 60);
         self.bitrate_kbps = self.bitrate_kbps.clamp(500, 20_000);
@@ -148,6 +161,7 @@ pub struct Settings {
     pub turn_pass: Option<String>,
     pub audio: AudioSettings,
     pub share: ShareSettings,
+    pub share_audio_output: Option<String>,
 }
 
 impl Default for Settings {
@@ -164,6 +178,7 @@ impl Default for Settings {
             turn_pass: None,
             audio: AudioSettings::default(),
             share: ShareSettings::default(),
+            share_audio_output: None,
         }
     }
 }
@@ -391,6 +406,17 @@ impl Description {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn share_presets_keep_aspect_and_use_standard_landscape_dimensions() {
+        assert_eq!(Resolution::P1080.target(2560, 1440), (1920, 1080));
+        assert_eq!(Resolution::P720.target(1920, 1080), (1280, 720));
+        assert_eq!(Resolution::P480.target(1080, 1920), (480, 852));
+        assert_eq!(Resolution::P1080.target(640, 480), (640, 480));
+        let relay = ShareSettings::default().for_relay();
+        assert_eq!((relay.fps, relay.bitrate_kbps), (30, 2500));
+        assert_eq!(relay.resolution.target(1920, 1080), (1280, 720));
+    }
 
     #[test]
     fn invite_roundtrip_and_rejects_plaintext() {

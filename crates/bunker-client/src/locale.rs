@@ -31,6 +31,10 @@ catalog! {
     Audio: "Voice and sound", "Голос и звук";
     Microphone: "Microphone", "Микрофон";
     Playback: "Playback device", "Устройство воспроизведения";
+    ShareAudio: "Screen share sound", "Звук демонстрации";
+    NoShareAudio: "Without sound", "Без звука";
+    SeparateShareAudio: "Choose different playback devices for the call and screen share.", "Выберите разные устройства для звонка и звука демонстрации.";
+    NetworkNextCall: "Network changes apply to the next call.", "Сетевые настройки применятся при следующем входе.";
     DefaultDevice: "System default", "Системное по умолчанию";
     MissingDevice: "Device unavailable", "Устройство недоступно";
     Refresh: "Refresh devices", "Обновить устройства";
@@ -45,8 +49,8 @@ catalog! {
     StopTest: "Stop test", "Остановить тест";
     Monitor: "Play the test back", "Прослушивать себя";
     Headphones: "Use headphones to avoid feedback.", "Используйте наушники, чтобы избежать обратной связи.";
-    AudioRecovering: "Waiting for audio device…", "Ожидаем аудиоустройство…";
     InputSignal: "Input level", "Уровень микрофона";
+    MicMuted: "Microphone is off", "Микрофон выключен";
     PeerGain: "Volume", "Громкость";
     PeerMute: "Mute locally", "Заглушить у себя";
     PeerUnmute: "Unmute locally", "Вернуть звук участника";
@@ -90,7 +94,7 @@ catalog! {
     ConnectingServer: "Connecting to signaling…", "Подключение к серверу сигнализации…";
     Waiting: "Waiting for a participant", "Ожидаем участника";
     ConnectingMedia: "Establishing WebRTC…", "Устанавливаем WebRTC…";
-    Connected: "Voice connected", "Голос подключён";
+    Connected: "Connection established", "Соединение установлено";
     Lost: "Signaling disconnected", "Связь с сервером сигнализации потеряна";
     RouteDirect: "Direct media route", "Прямой маршрут медиа";
     RouteRelay: "TURN relay", "Через TURN";
@@ -115,6 +119,7 @@ catalog! {
     Fps: "Frame rate", "Частота кадров";
     Bitrate: "Bitrate (kbps)", "Битрейт (кбит/с)";
     WaitingVideo: "Waiting for video…", "Ожидаем видео…";
+    StalledVideo: "Waiting for new frames…", "Ожидаем новые кадры…";
     SystemSound: "Stream sound", "Звук демонстрации";
     SystemMute: "Mute stream sound", "Заглушить звук демонстрации";
     SystemUnmute: "Unmute stream sound", "Вернуть звук демонстрации";

@@ -2,7 +2,8 @@ use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, bail, ensure};
 use bunker_audio::{
-    Controls, Decoder, Devices, Encoder, FRAME, FRAME_TIME, PcmFrame, RATE, next_frame,
+    CaptureDevice, Controls, Decoder, Encoder, FRAME, FRAME_TIME, PcmFrame, PlaybackDevice, RATE,
+    next_frame,
 };
 use bunker_core::{
     AVATARS, ClientMessage, Invitation, Profile, ROOM_CAPACITY, Settings, server_url,
@@ -12,28 +13,33 @@ use bytes::Bytes;
 use tokio::time::{MissedTickBehavior, interval, timeout};
 
 pub fn devices() -> Result<()> {
-    let mut devices = Devices::start(Arc::new(Controls::default()))?;
+    let controls = Arc::new(Controls::default());
+    let mut capture = CaptureDevice::open(controls.clone(), None)?;
+    let mut playback = PlaybackDevice::open(controls, None)?;
     let mut peak = 0.0_f32;
     let mut samples = 0;
     for _ in 0..100 {
         std::thread::sleep(FRAME_TIME);
-        samples += devices.capture.slots().min(FRAME);
-        for sample in next_frame(&mut devices.capture) {
+        if let Some(error) = capture.take_error().or_else(|| playback.take_error()) {
+            return Err(error.into());
+        }
+        samples += capture.samples.slots().min(FRAME);
+        for sample in next_frame(&mut capture.samples) {
             peak = peak.max(sample.abs());
         }
         // Exercise the playback callback with silence to avoid a feedback loop.
         for _ in 0..FRAME {
-            let _ = devices.playback.push(0.0);
+            let _ = playback.samples.push(0.0);
         }
     }
     println!(
         "backend={} capture_samples={samples} peak={peak:.5} playback_queued={}",
-        devices.backend,
-        FRAME * 6 - devices.playback.slots()
+        capture.backend,
+        FRAME * 6 - playback.samples.slots()
     );
     ensure!(samples >= RATE as usize, "No sustained microphone capture");
     ensure!(
-        devices.playback.slots() >= FRAME,
+        playback.samples.slots() >= FRAME,
         "No sustained playback consumption"
     );
     Ok(())
@@ -114,7 +120,10 @@ pub async fn direct(endpoint: &str, ca: PathBuf, device_audio: bool) -> Result<(
         controls
             .deafened
             .store(true, std::sync::atomic::Ordering::Relaxed);
-        Some(Devices::start(controls)?)
+        Some((
+            CaptureDevice::open(controls.clone(), None)?,
+            PlaybackDevice::open(controls, None)?,
+        ))
     } else {
         None
     };
@@ -131,9 +140,9 @@ pub async fn direct(endpoint: &str, ca: PathBuf, device_audio: bool) -> Result<(
     for frame in 0..120 {
         ticker.tick().await;
         let pcm = match &mut devices {
-            Some(devices) => {
-                capture_samples += devices.capture.slots().min(FRAME);
-                let mut pcm = next_frame(&mut devices.capture);
+            Some((capture, _)) => {
+                capture_samples += capture.samples.slots().min(FRAME);
+                let mut pcm = next_frame(&mut capture.samples);
                 for sample in &mut pcm {
                     capture_energy += f64::from(*sample).powi(2);
                     // The device probe raises quiet room noise above the codec floor.
@@ -150,7 +159,7 @@ pub async fn direct(endpoint: &str, ca: PathBuf, device_audio: bool) -> Result<(
             audio_a.record(packet, None)?;
         }
         while let Ok(packet) = b.received.try_recv() {
-            audio_b.record(packet, devices.as_mut())?;
+            audio_b.record(packet, devices.as_mut().map(|(_, playback)| playback))?;
         }
     }
     if devices.is_some() {
@@ -163,14 +172,14 @@ pub async fn direct(endpoint: &str, ca: PathBuf, device_audio: bool) -> Result<(
     }
     audio_a.verify("B → A")?;
     audio_b.verify("A → B")?;
-    if let Some(devices) = devices {
+    if let Some((capture, playback)) = devices {
         ensure!(
-            devices.playback.slots() >= FRAME,
+            playback.samples.slots() >= FRAME,
             "Audio output callback did not drain received PCM"
         );
         println!(
             "{} microphone crossed WebRTC, decoded PCM drained by the playback callback (muted)",
-            devices.backend
+            capture.backend
         );
     }
 
@@ -377,7 +386,7 @@ impl Meter {
     fn record(
         &mut self,
         packet: bunker_network::Packet,
-        mut devices: Option<&mut Devices>,
+        mut playback: Option<&mut PlaybackDevice>,
     ) -> Result<()> {
         self.codec.receive(packet.sequence, &packet.data, |pcm| {
             let (mut sin, mut cos): (f64, f64) = (0.0, 0.0);
@@ -393,11 +402,11 @@ impl Meter {
             // Compute coherent power per frame so gaps do not shift the oscillator phase.
             self.tone_amplitude += sin.hypot(cos);
             self.samples += pcm.len();
-            if let Some(devices) = devices.as_mut()
-                && devices.playback.slots() >= pcm.len()
+            if let Some(playback) = playback.as_mut()
+                && playback.samples.slots() >= pcm.len()
             {
                 for &sample in pcm {
-                    let _ = devices.playback.push(sample);
+                    let _ = playback.samples.push(sample);
                 }
             }
         })
@@ -515,8 +524,8 @@ pub fn encode_load(seconds: u64) -> Result<()> {
     Ok(())
 }
 
-pub fn system_audio(seconds: u64) -> Result<()> {
-    let mut system = bunker_capture::start_system_audio()?;
+pub fn system_audio(seconds: u64, output: Option<&str>) -> Result<()> {
+    let mut system = bunker_capture::start_system_audio(output)?;
     let deadline = std::time::Instant::now() + Duration::from_secs(seconds);
     let mut samples = 0_usize;
     while std::time::Instant::now() < deadline {

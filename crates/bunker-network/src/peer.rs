@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeMap,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -8,8 +9,8 @@ use bunker_core::Description;
 use bytes::{Bytes, BytesMut};
 use rtc::rtp::{Packet as RtpPacket, codec::h264::H264Packet, packetizer::Depacketizer};
 use rtc::rtp_transceiver::rtp_sender::{
-    RTCPFeedback, RTCRtpCodec, RTCRtpCodecParameters, RTCRtpCodingParameters,
-    RTCRtpEncodingParameters, RtpCodecKind,
+    RTCRtpCodec, RTCRtpCodecParameters, RTCRtpCodingParameters, RTCRtpEncodingParameters,
+    RtpCodecKind,
 };
 use tokio::{
     sync::{mpsc, watch},
@@ -24,7 +25,7 @@ use webrtc::{
         MediaEngine, PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler,
         RTCConfigurationBuilder, RTCIceCandidateType, RTCIceGatheringState, RTCIceServer,
         RTCIceTransportPolicy, RTCPeerConnectionState, RTCSessionDescription, Registry,
-        StatsSelector, configure_rtcp_reports,
+        StatsSelector, configure_nack, configure_rtcp_reports,
     },
     rtp_transceiver::RtpSender,
 };
@@ -35,6 +36,8 @@ const OPUS: &str = "audio/opus";
 const H264: &str = "video/H264";
 const FRAME_TIME: Duration = Duration::from_millis(20);
 const MAX_ACCESS_UNIT: usize = 2 * 1024 * 1024;
+const VIDEO_REORDER_WAIT: Duration = Duration::from_millis(250);
+const VIDEO_REORDER_LIMIT: usize = 512;
 
 pub struct Peer {
     pub id: u64,
@@ -118,6 +121,56 @@ impl VideoAccessUnit {
     }
 }
 
+#[derive(Default)]
+struct VideoReorder {
+    packets: BTreeMap<u16, RtpPacket>,
+    unit: VideoAccessUnit,
+    deadline: Option<tokio::time::Instant>,
+}
+
+impl VideoReorder {
+    fn push(&mut self, packet: RtpPacket, emit: impl FnMut(Bytes)) {
+        let seq = packet.header.sequence_number;
+        if self
+            .unit
+            .next_sequence
+            .is_some_and(|next| seq.wrapping_sub(next) >= 1 << 15)
+        {
+            return;
+        }
+        self.packets.entry(seq).or_insert(packet);
+        self.drain(emit);
+    }
+
+    fn drain(&mut self, mut emit: impl FnMut(Bytes)) {
+        while !self.packets.is_empty() {
+            let expected = self
+                .unit
+                .next_sequence
+                .unwrap_or_else(|| *self.packets.first_key_value().unwrap().0);
+            let seq = if self.packets.contains_key(&expected) {
+                self.deadline = None;
+                expected
+            } else {
+                let now = tokio::time::Instant::now();
+                let deadline = self.deadline.get_or_insert(now + VIDEO_REORDER_WAIT);
+                if self.packets.len() < VIDEO_REORDER_LIMIT && now < *deadline {
+                    return;
+                }
+                *self
+                    .packets
+                    .keys()
+                    .min_by_key(|seq| seq.wrapping_sub(expected))
+                    .unwrap()
+            };
+            if let Some(data) = self.unit.push(self.packets.remove(&seq).unwrap()) {
+                emit(data);
+            }
+        }
+        self.deadline = None;
+    }
+}
+
 #[async_trait::async_trait]
 impl PeerConnectionEventHandler for Events {
     async fn on_ice_gathering_state_change(&self, state: RTCIceGatheringState) {
@@ -172,15 +225,19 @@ impl PeerConnectionEventHandler for Events {
             RtpCodecKind::Video => {
                 let output = self.video.clone();
                 tokio::spawn(async move {
-                    let mut unit = VideoAccessUnit::default();
+                    let mut reorder = VideoReorder::default();
+                    let emit = |data| {
+                        let _ = output.try_send(VideoPacket { peer, data });
+                    };
                     loop {
                         tokio::select! {
                             _ = output.closed() => break,
+                            _ = tokio::time::sleep_until(reorder.deadline.unwrap_or_else(tokio::time::Instant::now)), if reorder.deadline.is_some() => {
+                                reorder.drain(emit);
+                            }
                             event = track.poll() => match event {
                                 Some(TrackRemoteEvent::OnRtpPacket(packet)) => {
-                                    if let Some(data) = unit.push(packet) {
-                                        let _ = output.try_send(VideoPacket { peer, data });
-                                    }
+                                    reorder.push(packet, emit);
                                 }
                                 Some(TrackRemoteEvent::OnEnded) | None => break,
                                 _ => {}
@@ -227,20 +284,7 @@ impl Peer {
             channels: 0,
             sdp_fmtp_line: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f"
                 .into(),
-            rtcp_feedback: vec![
-                RTCPFeedback {
-                    typ: "nack".into(),
-                    parameter: String::new(),
-                },
-                RTCPFeedback {
-                    typ: "nack".into(),
-                    parameter: "pli".into(),
-                },
-                RTCPFeedback {
-                    typ: "ccm".into(),
-                    parameter: "fir".into(),
-                },
-            ],
+            rtcp_feedback: vec![],
         };
         media.register_codec(
             RTCRtpCodecParameters {
@@ -331,9 +375,10 @@ impl Peer {
                 }],
             ),
         )?);
+        let registry = configure_nack(configure_rtcp_reports(Registry::new()), &mut media);
         let connection = PeerConnectionBuilder::new()
             .with_media_engine(media)
-            .with_interceptor_registry(configure_rtcp_reports(Registry::new()))
+            .with_interceptor_registry(registry)
             .with_udp_addrs(vec![if loopback { "127.0.0.1:0" } else { "0.0.0.0:0" }])
             .with_configuration(
                 RTCConfigurationBuilder::default()
@@ -550,11 +595,15 @@ impl Peer {
         {
             stats.rtt_ms = Some(pair.current_round_trip_time * 1000.0);
         }
-        if let Some(stream) = report.inbound_rtp_streams().next() {
+        if let Some(stream) = report
+            .inbound_rtp_streams()
+            .find(|stream| stream.track_identifier == "voice")
+        {
             let rx = &stream.received_rtp_stream_stats;
             if rx.packets_received != 0 {
                 let lost = rx.packets_lost.max(0) as f64;
-                stats.jitter_ms = Some(rx.jitter * 1000.0);
+                // rtc 0.21.2 copies RTCP RR jitter ticks into this stats field.
+                stats.jitter_ms = Some(rx.jitter * 1000.0 / 48_000.0);
                 stats.loss_percent = Some(100.0 * lost / (rx.packets_received as f64 + lost));
             }
         }
@@ -608,6 +657,24 @@ impl Peer {
 mod tests {
     use super::*;
     use rtc::rtp::Header;
+
+    #[test]
+    fn video_reorder_recovers_a_late_middle_fragment_across_sequence_wrap() {
+        let mut reorder = VideoReorder::default();
+        let mut frames = Vec::new();
+        reorder.push(fragment(65534, 100, false, &[0x7c, 0x85, 1]), |frame| {
+            frames.push(frame)
+        });
+        reorder.push(fragment(0, 100, true, &[0x7c, 0x45, 3]), |frame| {
+            frames.push(frame)
+        });
+        assert!(frames.is_empty());
+        reorder.push(fragment(65535, 100, false, &[0x7c, 0x05, 2]), |frame| {
+            frames.push(frame)
+        });
+        assert_eq!(frames, [Bytes::from_static(&[0, 0, 0, 1, 0x65, 1, 2, 3])]);
+        assert!(reorder.deadline.is_none());
+    }
 
     fn fragment(seq: u16, ts: u32, marker: bool, payload: &'static [u8]) -> RtpPacket {
         RtpPacket {

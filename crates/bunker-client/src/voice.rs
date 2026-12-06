@@ -6,13 +6,14 @@ use std::{
 
 use anyhow::Result;
 use bunker_audio::{
-    Controls, Decoder, Devices, Encoder, FRAME, FRAME_TIME, Gate, PcmFrame, next_frame, rms,
+    AudioStream, CaptureDevice, Controls, Decoder, Encoder, FRAME, FRAME_TIME, Gate, PcmFrame,
+    PlaybackDevice, next_frame, rms,
 };
 use bunker_core::{AudioSettings, VoiceMode};
 use bunker_network::{Options, Session, Status};
 use bytes::Bytes;
 use tokio::{
-    sync::watch,
+    sync::{mpsc, watch},
     time::{MissedTickBehavior, interval},
 };
 use tokio_util::sync::CancellationToken;
@@ -22,7 +23,8 @@ pub struct Levels {
     pub input_percent: u8,
     pub speaking: BTreeSet<u64>,
     pub backend: &'static str,
-    pub device_error: Option<String>,
+    pub input_error: Option<String>,
+    pub output_error: Option<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -31,7 +33,7 @@ pub struct VideoStats {
     pub height: u32,
     pub fps: f32,
     pub kbps: f32,
-    last: Option<Instant>,
+    pub last: Option<Instant>,
 }
 
 pub struct MemberVolume {
@@ -60,6 +62,7 @@ pub struct Call {
     pub control: bunker_network::Control,
     pub video: Arc<Mutex<BTreeMap<u64, Arc<bunker_media::RgbaFrame>>>>,
     pub video_stats: Arc<Mutex<BTreeMap<u64, VideoStats>>>,
+    pub audio_settings: watch::Sender<AudioSettings>,
     cancel: CancellationToken,
 }
 
@@ -67,7 +70,7 @@ struct AudioState {
     levels: watch::Sender<Levels>,
     controls: Arc<Controls>,
     gains: Arc<Mutex<BTreeMap<u64, MemberVolume>>>,
-    settings: AudioSettings,
+    settings: watch::Receiver<AudioSettings>,
 }
 
 impl Call {
@@ -83,18 +86,21 @@ impl Call {
         controls.muted.store(true, Relaxed);
         let gains = Arc::new(Mutex::new(BTreeMap::new()));
         let (level_tx, levels) = watch::channel(Levels::default());
+        let (audio_settings, audio_config) = watch::channel(settings);
         let audio = AudioState {
             levels: level_tx,
             controls: controls.clone(),
             gains: gains.clone(),
-            settings,
+            settings: audio_config,
         };
         let (updates, state) = watch::channel(Status::default());
-        let session = {
+        let mut session = {
             let _enter = runtime.enter();
             Session::spawn(options, || {})
         };
         let control = session.control();
+        let video_packets = std::mem::replace(&mut session.video_received, mpsc::channel(1).1);
+        let video_status = session.status.clone();
         let video = Arc::new(Mutex::new(BTreeMap::new()));
         let thread_video = video.clone();
         let video_stats = Arc::new(Mutex::new(BTreeMap::new()));
@@ -103,15 +109,25 @@ impl Call {
         std::thread::Builder::new()
             .name("bunker-voice".into())
             .spawn(move || {
-                let result = runtime.block_on(run(
-                    session,
-                    &updates,
-                    &wake,
-                    audio,
-                    stop,
-                    thread_video,
-                    thread_stats,
-                ));
+                let result = std::thread::scope(|scope| {
+                    let close = stop.clone().drop_guard();
+                    let video_stop = stop.clone();
+                    let video_runtime = runtime.clone();
+                    let video_wake = &wake;
+                    scope.spawn(move || {
+                        video_runtime.block_on(receive_video(
+                            video_packets,
+                            video_status,
+                            video_stop,
+                            thread_video,
+                            thread_stats,
+                            video_wake,
+                        ));
+                    });
+                    let result = runtime.block_on(run(session, &updates, &wake, audio, stop));
+                    drop(close);
+                    result
+                });
                 if let Err(error) = result {
                     updates.send_modify(|status| {
                         status.routes.clear();
@@ -128,6 +144,7 @@ impl Call {
             control,
             video,
             video_stats,
+            audio_settings,
             cancel,
         })
     }
@@ -139,13 +156,40 @@ impl Drop for Call {
     }
 }
 
-impl AudioState {
-    fn open(&self) -> Result<Devices> {
-        Devices::open(
-            self.controls.clone(),
-            self.settings.input.as_deref(),
-            self.settings.output.as_deref(),
-        )
+struct DeviceRecovery<T> {
+    stream: Option<AudioStream<T>>,
+    error: Option<String>,
+    retry_at: Instant,
+}
+
+impl<T> DeviceRecovery<T> {
+    fn new() -> Self {
+        Self {
+            stream: None,
+            error: None,
+            retry_at: Instant::now(),
+        }
+    }
+
+    fn poll(&mut self, open: impl FnOnce() -> Result<AudioStream<T>>) {
+        let now = Instant::now();
+        if let Some(error) = self.stream.as_mut().and_then(AudioStream::take_error) {
+            self.error = Some(error.to_string());
+            self.stream = None;
+            self.retry_at = now + Duration::from_secs(2);
+        }
+        if self.stream.is_none() && now >= self.retry_at {
+            match open() {
+                Ok(stream) => {
+                    self.stream = Some(stream);
+                    self.error = None;
+                }
+                Err(error) => {
+                    self.error = Some(format!("{error:#}"));
+                    self.retry_at = Instant::now() + Duration::from_secs(2);
+                }
+            }
+        }
     }
 }
 
@@ -159,41 +203,44 @@ async fn run(
     mut session: Session,
     updates: &watch::Sender<Status>,
     wake: &impl Fn(),
-    audio: AudioState,
+    mut audio: AudioState,
     stop: CancellationToken,
-    video: Arc<Mutex<BTreeMap<u64, Arc<bunker_media::RgbaFrame>>>>,
-    video_stats: Arc<Mutex<BTreeMap<u64, VideoStats>>>,
 ) -> Result<()> {
-    let (mut devices, mut device_error) = match audio.open() {
-        Ok(devices) => (Some(devices), None),
-        Err(error) => (None, Some(format!("{error:#}"))),
-    };
-    if stop.is_cancelled() {
-        return Ok(());
-    }
+    let mut input = DeviceRecovery::new();
+    let mut output = DeviceRecovery::new();
     let mut encoder = Encoder::new()?;
     let mut sources = BTreeMap::<u64, Source>::new();
     let mut system_sources = BTreeMap::<u64, Source>::new();
-    let mut video_decoders = BTreeMap::<u64, bunker_media::Decoder>::new();
-    let mut gate = Gate::new(audio.settings.threshold_db);
+    let mut settings = audio.settings.borrow_and_update().clone();
+    let mut gate = Gate::new(settings.threshold_db);
     let mut data = [0; 1275];
     let mut ticker = interval(FRAME_TIME);
     ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut meter = interval(Duration::from_millis(100));
     meter.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut microphone = 0.0_f32;
-    let mut reconnect = devices.is_none().then(Instant::now);
     loop {
         tokio::select! {
             _ = stop.cancelled() => return Ok(()),
+            changed = audio.settings.changed() => {
+                changed?;
+                let updated = audio.settings.borrow_and_update().clone();
+                if updated.input != settings.input {
+                    input = DeviceRecovery::new();
+                }
+                if updated.output != settings.output {
+                    output = DeviceRecovery::new();
+                }
+                if updated.threshold_db != settings.threshold_db || updated.mode != settings.mode || updated.input != settings.input {
+                    gate = Gate::new(updated.threshold_db);
+                }
+                settings = updated;
+            }
             changed = session.status.changed() => {
                 changed?;
                 let state = session.status.borrow_and_update().clone();
                 sources.retain(|id, _| state.routes.contains_key(id));
                 system_sources.retain(|id, _| state.routes.contains_key(id));
-                video_decoders.retain(|id, _| state.routes.contains_key(id));
-                video.lock().unwrap().retain(|id, _| state.routes.contains_key(id));
-                video_stats.lock().unwrap().retain(|id, _| state.routes.contains_key(id));
                 audio.gains.lock().unwrap().retain(|id, _| state.members.iter().any(|member| member.id == *id));
                 let failed = state.error.is_some();
                 updates.send_replace(state);
@@ -201,33 +248,21 @@ async fn run(
                 if failed { return Ok(()) }
             }
             _ = ticker.tick() => {
-                if let Some(error) = devices.as_mut().and_then(Devices::take_error) {
-                    device_error = Some(format!("{error:#}"));
-                    devices = None;
-                    reconnect = Some(Instant::now());
+                input.poll(|| CaptureDevice::open(audio.controls.clone(), settings.input.as_deref()));
+                output.poll(|| PlaybackDevice::open(audio.controls.clone(), settings.output.as_deref()));
+                let mut pcm = input.stream.as_mut().map_or([0.0; FRAME], |device| next_frame(&mut device.samples));
+                if input.stream.is_none() {
                     gate.reset();
                 }
-                if reconnect.is_some_and(|since| since.elapsed() >= Duration::from_secs(2)) {
-                    reconnect = Some(Instant::now());
-                    match audio.open() {
-                        Ok(reopened) => {
-                            devices = Some(reopened);
-                            device_error = None;
-                            reconnect = None;
-                        }
-                        Err(error) => device_error = Some(format!("{error:#}")),
-                    }
-                }
-                let mut pcm = devices.as_mut().map_or([0.0; FRAME], |device| next_frame(&mut device.capture));
-                for sample in &mut pcm { *sample = (*sample * audio.settings.input_gain).clamp(-1.0, 1.0); }
+                for sample in &mut pcm { *sample = (*sample * settings.input_gain).clamp(-1.0, 1.0); }
                 let level = rms(&pcm);
                 microphone = microphone.max(level);
                 if audio.controls.muted.load(Relaxed)
-                    || audio.settings.mode == VoiceMode::PushToTalk && !audio.controls.ptt.load(Relaxed)
+                    || settings.mode == VoiceMode::PushToTalk && !audio.controls.ptt.load(Relaxed)
                 {
                     gate.reset();
                     pcm.fill(0.0);
-                } else if audio.settings.mode == VoiceMode::Activity {
+                } else if settings.mode == VoiceMode::Activity {
                     pcm = gate.apply(pcm, level);
                 }
                 if !session.status.borrow().routes.is_empty()
@@ -240,7 +275,7 @@ async fn run(
                 let gains = audio.gains.lock().unwrap();
                 for (&id, source) in &mut sources {
                     if let Some(frame) = source.frames.pop_front() {
-                        let gain = gains.get(&id).map_or(1.0, |volume| if volume.muted { 0.0 } else { volume.gain }) * audio.settings.output_gain;
+                        let gain = gains.get(&id).map_or(1.0, |volume| if volume.muted { 0.0 } else { volume.gain }) * settings.output_gain;
                         for (out, sample) in mixed.iter_mut().zip(frame) { *out += sample * gain; }
                     }
                 }
@@ -248,13 +283,13 @@ async fn run(
                     if let Some(frame) = source.frames.pop_front() {
                         let gain = gains.get(&id).map_or(1.0, |volume| {
                             if volume.system_muted { 0.0 } else { volume.system_gain }
-                        }) * audio.settings.output_gain;
+                        }) * settings.output_gain;
                         for (out, sample) in mixed.iter_mut().zip(frame) { *out += sample * gain; }
                     }
                 }
                 drop(gains);
-                if let Some(devices) = devices.as_mut() && devices.playback.slots() >= FRAME {
-                    for sample in mixed { let _ = devices.playback.push(sample.clamp(-1.0, 1.0)); }
+                if let Some(device) = output.stream.as_mut() && device.samples.slots() >= FRAME {
+                    for sample in mixed { let _ = device.samples.push(sample.clamp(-1.0, 1.0)); }
                 }
             }
             Some(packet) = session.system_received.recv() => {
@@ -270,8 +305,68 @@ async fn run(
                     }
                 });
             }
-            Some(packet) = session.video_received.recv() => {
+            Some(packet) = session.received.recv() => {
                 if !session.status.borrow().routes.contains_key(&packet.peer) { continue }
+                if let std::collections::btree_map::Entry::Vacant(slot) = sources.entry(packet.peer) {
+                    slot.insert(Source { decoder: Decoder::new()?, frames: VecDeque::with_capacity(4), last_spoken: None });
+                }
+                let source = sources.get_mut(&packet.peer).unwrap();
+                let _ = source.decoder.receive(packet.sequence, &packet.data, |pcm| {
+                    if rms(pcm) >= 0.012 {
+                        source.last_spoken = Some(Instant::now());
+                    }
+                    if let Ok(frame) = <PcmFrame>::try_from(pcm) {
+                        if source.frames.len() == 4 { source.frames.pop_front(); }
+                        source.frames.push_back(frame);
+                    }
+                });
+            }
+            _ = meter.tick() => {
+                let input_percent = (100.0 * ((20.0 * microphone.max(0.0001).log10() + 70.0) / 70.0).clamp(0.0, 1.0)) as u8;
+                microphone = 0.0;
+                let speaking = sources.iter().filter_map(|(&id, source)| {
+                    source.last_spoken.filter(|time| time.elapsed() < Duration::from_millis(300)).map(|_| id)
+                }).collect();
+                let new = Levels {
+                    input_percent,
+                    speaking,
+                    backend: input.stream.as_ref().map(|device| device.backend)
+                        .or_else(|| output.stream.as_ref().map(|device| device.backend)).unwrap_or(""),
+                    input_error: input.error.clone(),
+                    output_error: output.error.clone(),
+                };
+                if *audio.levels.borrow() != new {
+                    audio.levels.send_replace(new);
+                    wake();
+                }
+            }
+        }
+    }
+}
+
+async fn receive_video(
+    mut packets: mpsc::Receiver<bunker_network::VideoPacket>,
+    mut state: watch::Receiver<Status>,
+    stop: CancellationToken,
+    video: Arc<Mutex<BTreeMap<u64, Arc<bunker_media::RgbaFrame>>>>,
+    video_stats: Arc<Mutex<BTreeMap<u64, VideoStats>>>,
+    wake: &impl Fn(),
+) {
+    let mut video_decoders = BTreeMap::<u64, bunker_media::Decoder>::new();
+    loop {
+        tokio::select! {
+            _ = stop.cancelled() => return,
+            changed = state.changed() => {
+                if changed.is_err() { return; }
+                let status = state.borrow_and_update();
+                let active = |id: &u64| status.routes.contains_key(id) && status.sharing.contains(id);
+                video_decoders.retain(|id, _| active(id));
+                video.lock().unwrap().retain(|id, _| active(id));
+                video_stats.lock().unwrap().retain(|id, _| active(id));
+            }
+            packet = packets.recv() => {
+                let Some(packet) = packet else { return };
+                if !state.borrow().routes.contains_key(&packet.peer) { continue }
                 let decoder = match video_decoders.entry(packet.peer) {
                     std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
                     std::collections::btree_map::Entry::Vacant(slot) => {
@@ -310,45 +405,13 @@ async fn run(
                     wake();
                 }
             }
-            Some(packet) = session.received.recv() => {
-                if !session.status.borrow().routes.contains_key(&packet.peer) { continue }
-                if let std::collections::btree_map::Entry::Vacant(slot) = sources.entry(packet.peer) {
-                    slot.insert(Source { decoder: Decoder::new()?, frames: VecDeque::with_capacity(4), last_spoken: None });
-                }
-                let source = sources.get_mut(&packet.peer).unwrap();
-                let _ = source.decoder.receive(packet.sequence, &packet.data, |pcm| {
-                    if rms(pcm) >= 0.012 {
-                        source.last_spoken = Some(Instant::now());
-                    }
-                    if let Ok(frame) = <PcmFrame>::try_from(pcm) {
-                        if source.frames.len() == 4 { source.frames.pop_front(); }
-                        source.frames.push_back(frame);
-                    }
-                });
-            }
-            _ = meter.tick() => {
-                let input_percent = (100.0 * ((20.0 * microphone.max(0.0001).log10() + 70.0) / 70.0).clamp(0.0, 1.0)) as u8;
-                microphone = 0.0;
-                let speaking = sources.iter().filter_map(|(&id, source)| {
-                    source.last_spoken.filter(|time| time.elapsed() < Duration::from_millis(300)).map(|_| id)
-                }).collect();
-                let new = Levels {
-                    input_percent,
-                    speaking,
-                    backend: devices.as_ref().map_or("", |device| device.backend),
-                    device_error: device_error.clone(),
-                };
-                if *audio.levels.borrow() != new {
-                    audio.levels.send_replace(new);
-                    wake();
-                }
-            }
         }
     }
 }
 
 pub struct MicTest {
     pub level: watch::Receiver<Result<u8, String>>,
+    pub playback_error: watch::Receiver<Option<String>>,
     pub listen: Arc<std::sync::atomic::AtomicBool>,
     cancel: CancellationToken,
 }
@@ -360,55 +423,57 @@ impl MicTest {
         let listen = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let echo = listen.clone();
         let (updates, level) = watch::channel(Ok(0));
+        let (playback_updates, playback_error) = watch::channel(None);
         std::thread::Builder::new()
             .name("bunker-mic-test".into())
             .spawn(move || {
                 let controls = Arc::new(Controls::default());
-                let mut devices = match Devices::open(
-                    controls.clone(),
-                    settings.input.as_deref(),
-                    settings.output.as_deref(),
-                ) {
-                    Ok(devices) => devices,
-                    Err(error) => {
-                        let _ = updates.send_replace(Err(format!("{error:#}")));
-                        wake();
-                        return;
-                    }
-                };
+                let mut input = DeviceRecovery::new();
+                let mut output = DeviceRecovery::new();
                 let mut frame = 0;
                 let mut peak = 0.0_f32;
                 while !stop.is_cancelled() {
-                    if let Some(error) = devices.take_error() {
-                        let _ = updates.send_replace(Err(format!("{error:#}")));
-                        wake();
-                        break;
-                    }
-                    std::thread::sleep(FRAME_TIME);
-                    let mut pcm = next_frame(&mut devices.capture);
-                    for sample in &mut pcm {
-                        *sample = (*sample * settings.input_gain).clamp(-1.0, 1.0);
-                    }
-                    peak = peak.max(rms(&pcm));
-                    let enabled = echo.load(Relaxed);
-                    controls.deafened.store(!enabled, Relaxed);
-                    if enabled && devices.playback.slots() >= FRAME {
-                        for sample in pcm {
-                            let _ = devices
-                                .playback
-                                .push((sample * settings.output_gain).clamp(-1.0, 1.0));
+                    input.poll(|| CaptureDevice::open(controls.clone(), settings.input.as_deref()));
+                    if let Some(device) = input.stream.as_mut() {
+                        let mut pcm = next_frame(&mut device.samples);
+                        for sample in &mut pcm {
+                            *sample = (*sample * settings.input_gain).clamp(-1.0, 1.0);
+                        }
+                        peak = peak.max(rms(&pcm));
+                        if echo.load(Relaxed) {
+                            output.poll(|| {
+                                PlaybackDevice::open(controls.clone(), settings.output.as_deref())
+                            });
+                            if let Some(device) = output.stream.as_mut()
+                                && device.samples.slots() >= FRAME
+                            {
+                                for sample in pcm {
+                                    let _ = device
+                                        .samples
+                                        .push((sample * settings.output_gain).clamp(-1.0, 1.0));
+                                }
+                            }
+                        } else {
+                            output = DeviceRecovery::new();
                         }
                     }
                     frame += 1;
                     if frame % 5 == 0 {
-                        let _ = updates.send_replace(Ok((peak.sqrt() * 100.0) as u8));
+                        let level = match &input.error {
+                            Some(error) => Err(error.clone()),
+                            None => Ok((peak.sqrt() * 100.0) as u8),
+                        };
+                        let _ = updates.send_replace(level);
+                        playback_updates.send_replace(output.error.clone());
                         peak = 0.0;
                         wake();
                     }
+                    std::thread::sleep(FRAME_TIME);
                 }
             })?;
         Ok(Self {
             level,
+            playback_error,
             listen,
             cancel,
         })

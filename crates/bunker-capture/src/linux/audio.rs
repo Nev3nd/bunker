@@ -18,7 +18,18 @@ use crate::SystemAudio;
 const RATE: u32 = 48_000;
 const FRAME: usize = 960;
 
-pub fn start_system_audio() -> Result<SystemAudio> {
+pub fn start_system_audio(output: Option<&str>) -> Result<SystemAudio> {
+    let target = output
+        .map(|value| {
+            let id = bunker_audio::explicit_output_id(value)
+                .context("Select a PipeWire playback device")?;
+            anyhow::ensure!(
+                id.host().name() == "PipeWire",
+                "Select a PipeWire playback device"
+            );
+            Ok::<_, anyhow::Error>(id.id().to_owned())
+        })
+        .transpose()?;
     let (producer, capture) = RingBuffer::new(FRAME * 4);
     let stop = Arc::new(AtomicBool::new(false));
     let error = Arc::new(Mutex::new(None));
@@ -27,7 +38,7 @@ pub fn start_system_audio() -> Result<SystemAudio> {
     let thread = std::thread::Builder::new()
         .name("bunker-system-audio".into())
         .spawn(move || {
-            if let Err(failure) = run(producer, thread_stop) {
+            if let Err(failure) = run(producer, thread_stop, target) {
                 *thread_error.lock().unwrap() = Some(failure.to_string());
             }
         })
@@ -41,7 +52,7 @@ struct State {
     channels: usize,
 }
 
-fn run(producer: Producer<f32>, stop: Arc<AtomicBool>) -> Result<()> {
+fn run(producer: Producer<f32>, stop: Arc<AtomicBool>, target: Option<String>) -> Result<()> {
     pw::init();
     let mainloop = pw::main_loop::MainLoopRc::new(None).context("PipeWire main loop")?;
     let context = pw::context::ContextRc::new(&mainloop, None).context("PipeWire context")?;
@@ -86,12 +97,19 @@ fn run(producer: Producer<f32>, stop: Arc<AtomicBool>) -> Result<()> {
         .register();
 
     let deadline = Instant::now() + Duration::from_secs(3);
-    while sinks.borrow().is_empty() && Instant::now() < deadline {
+    while !stop.load(Relaxed)
+        && target.as_ref().map_or_else(
+            || sinks.borrow().is_empty(),
+            |name| !sinks.borrow().contains(name),
+        )
+        && Instant::now() < deadline
+    {
         let _ = mainloop
             .loop_()
             .iterate(pw::loop_::Timeout::Finite(Duration::from_millis(50)));
     }
-    if let Some(object) = metadata_global.borrow().as_ref()
+    if target.is_none()
+        && let Some(object) = metadata_global.borrow().as_ref()
         && let Ok(metadata) = registry.bind::<pw::metadata::Metadata, _>(object)
     {
         let default = default_sink.clone();
@@ -115,11 +133,19 @@ fn run(producer: Producer<f32>, stop: Arc<AtomicBool>) -> Result<()> {
                 .iterate(pw::loop_::Timeout::Finite(Duration::from_millis(50)));
         }
     }
-    let sink = default_sink
-        .borrow()
-        .clone()
-        .or_else(|| sinks.borrow().first().cloned())
-        .context("No playback sink available to monitor")?;
+    let sink = if let Some(target) = target {
+        anyhow::ensure!(
+            sinks.borrow().contains(&target),
+            "Selected playback sink is unavailable"
+        );
+        target
+    } else {
+        default_sink
+            .borrow()
+            .clone()
+            .or_else(|| sinks.borrow().first().cloned())
+            .context("No playback sink available to monitor")?
+    };
     drop(_registry_listener);
     drop(registry);
 
@@ -132,6 +158,8 @@ fn run(producer: Producer<f32>, stop: Arc<AtomicBool>) -> Result<()> {
             *pw::keys::MEDIA_ROLE => "Music",
             *pw::keys::STREAM_CAPTURE_SINK => "true",
             *pw::keys::TARGET_OBJECT => sink.as_str(),
+            "node.dont-fallback" => "true",
+            "node.dont-move" => "true",
         },
     )
     .context("PipeWire monitor stream")?;
@@ -228,6 +256,9 @@ fn run(producer: Producer<f32>, stop: Arc<AtomicBool>) -> Result<()> {
         let _ = mainloop
             .loop_()
             .iterate(pw::loop_::Timeout::Finite(Duration::from_millis(100)));
+        if let pw::stream::StreamState::Error(message) = stream.state() {
+            anyhow::bail!(message);
+        }
     }
     Ok(())
 }
